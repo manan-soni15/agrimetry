@@ -1,12 +1,12 @@
 "use client";
+import FieldWorkspace from "../FieldWorkspace";
+import { fieldKey, readTest } from "@/lib/rotation/snapshot";
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { area as calculateArea } from "@turf/area";
-import { buildSoilProfile, confidenceFor, DEPTHS, SOIL_PROPERTIES } from "@/lib/soil-health/interpret";
+import { buildSoilProfile, normalizeFarmerTest, confidenceFor, DEPTHS, SOIL_PROPERTIES } from "@/lib/soil-health/interpret";
 
-const FIELDS_KEY = "agrimetry:global-farm-map:v1";
-const SELECTED_FIELD_KEY = "agrimetry:vegetation:selected-field:v1";
 const TEST_KEY_PREFIX = "agrimetry:soil-test:v1:";
 const EMPTY_TEST = { ph: "", socPercent: "", sand: "", silt: "", clay: "", bulkDensity: "" };
 const LEVEL_COLORS = { good: "#4a7046", high: "#2f6b3a", moderate: "#d6b04a", watch: "#d6b04a", low: "#c2412f", limiting: "#c2412f" };
@@ -27,7 +27,6 @@ function Icon({ name, size = 18 }) {
 }
 
 const fieldName = (feature, index = 0) => feature?.properties?.fieldName || feature?.properties?.name || `Field ${index + 1}`;
-const fieldKey = (feature, index = 0) => String(feature?.id || feature?.properties?.fieldName || `field-${index}`);
 function areaLabel(feature) {
   try {
     const m2 = calculateArea(feature);
@@ -82,49 +81,28 @@ function SoilMoistureStory({ data }) {
         <article><span>{data.kind === "smap" ? "ROOT-ZONE PERCENTILE" : "DATA SOURCE"}</span><strong>{data.kind === "smap" && Number.isFinite(latest.rootPercentile) ? `${latest.rootPercentile.toFixed(0)}th` : data.kind === "smap" ? "—" : "MERRA-2"}</strong><small>{data.kind === "smap" ? "Relative to this location's SMAP record since 2015" : "Broader model-based context, not SMAP"}</small></article>
       </div>
       <div className="sh-smap-story-grid">
-        <article><span>THE DEEPER STORY</span><strong>{data.story?.headline || "Recent water conditions"}</strong><p>{data.story?.observations?.join(" ") || "Recent SMAP readings add context to the water held in the wider landscape."}</p></article>
+        <article><span>THE DEEPER STORY</span><strong>{data.story?.headline || "Recent water conditions"}</strong><p>{data.story?.observations?.join(" ") || "Recent NASA water estimates add context to the water held in the wider landscape."}</p></article>
         <article><span>HOW THE LAST 90 DAYS MOVED</span><strong>Root zone: {trendLabel(data.summary.rootTrend?.direction)}</strong><p>Surface layer: {trendLabel(data.summary.surfaceTrend?.direction)}. These trends describe the available sequence of readings, not a forecast or a diagnosis of crop stress.</p></article>
       </div>
       <div className="vi-story-next"><span className="vi-overline">WHAT TO CHECK NEXT</span><p>{data.story?.nextStep || "Compare these readings with rainfall, crop stage and what is visible in the field."}</p></div>
-      <small className="vi-method-note">{data.source?.name || "NASA POWER soil-water context"} · native resolution about {Math.round((data.source?.nativeResolutionMetres || 9000) / 1000)} km · {data.summary.observationCount || 0} valid daily observations · through {dateLabel(data.source?.endDate || latest.date)}. {data.source?.note || ""}</small>
+      <small className="vi-method-note">{data.source?.name || "NASA POWER soil-water context"} · native resolution about {Math.round((data.source?.nativeResolutionMetres || (data.kind==="wetness"?50000:9000)) / 1000)} km · {data.summary.observationCount || 0} valid daily observations · through {dateLabel(data.source?.endDate || latest.date)}. {data.source?.note || ""}</small>
     </section>
   );
 }
 
 export default function SoilHealthIntelligence() {
-  const [fields, setFields] = useState([]);
-  const [selectedFieldId, setSelectedFieldId] = useState("");
+  return <FieldWorkspace component={FieldPanel}/>;
+}
+
+function FieldPanel({fields,selectedFieldId,selectField,field}) {
   const [loading, setLoading] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
-  const [test, setTest] = useState(EMPTY_TEST);
+  const [test, setTest] = useState(()=>({...EMPTY_TEST,...readTest(field,selectedFieldId)}));
   const [testSaved, setTestSaved] = useState(false);
   const [deepLoading, setDeepLoading] = useState("");
   const [deepError, setDeepError] = useState("");
-
-  useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(FIELDS_KEY) || "[]");
-      const selected = JSON.parse(localStorage.getItem(SELECTED_FIELD_KEY) || "null");
-      const safe = Array.isArray(stored) ? stored.filter((f) => ["Polygon", "MultiPolygon"].includes(f?.geometry?.type)) : [];
-      if (selected?.geometry && !safe.some((f) => String(f.id) === String(selected.id))) safe.unshift(selected);
-      setFields(safe);
-      if (selected?.geometry) setSelectedFieldId(fieldKey(selected));
-      else if (safe.length) setSelectedFieldId(fieldKey(safe[0], 0));
-    } catch {
-      setError("Saved field boundaries could not be read. Return to the Global Farm Map and save the field again.");
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!selectedFieldId) return;
-    try {
-      const saved = JSON.parse(localStorage.getItem(TEST_KEY_PREFIX + selectedFieldId) || "null");
-      setTest(saved ? { ...EMPTY_TEST, ...saved } : EMPTY_TEST);
-    } catch { setTest(EMPTY_TEST); }
-    setTestSaved(false);
-  }, [selectedFieldId]);
 
   useEffect(() => {
     if (!loading) return undefined;
@@ -150,6 +128,7 @@ export default function SoilHealthIntelligence() {
     setLoading(true);
     setError("");
     setResult(null);
+    setDeepError("");
     try {
       const response = await fetch("/api/soil-health", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ field: selectedField }) });
       const payload = await response.json().catch(() => ({}));
@@ -191,30 +170,31 @@ export default function SoilHealthIntelligence() {
     }
   }
 
-  function selectField(id) {
-    const feature = fields.find((item, index) => fieldKey(item, index) === id);
-    setSelectedFieldId(id);
-    setResult(null);
-    setError("");
-    if (feature) { try { localStorage.setItem(SELECTED_FIELD_KEY, JSON.stringify(feature)); } catch {} }
-  }
 
   function updateTest(key, value) {
     setTest((current) => ({ ...current, [key]: value }));
     setTestSaved(false);
   }
   function saveTest() {
-    try { localStorage.setItem(TEST_KEY_PREFIX + selectedFieldId, JSON.stringify(test)); setTestSaved(true); } catch { setError("Your soil test could not be saved in this browser."); }
+    if (textureWarning) {setError("Check the texture percentages before saving.");return;}
+    const normalized=normalizeFarmerTest(test);
+    if (Object.entries(test).some(([key,v])=>String(v).trim() && !Number.isFinite(normalized[{ph:"phh2o",socPercent:"soc",bulkDensity:"bdod"}[key] || key]))) {
+      setError("Check that your soil values are within the ranges shown.");return;
+    }
+    setError("");
+    try { localStorage.setItem(TEST_KEY_PREFIX + selectedFieldId, JSON.stringify({geometry:field.geometry,values:test})); setTestSaved(true); } catch { setError("Your soil test could not be saved in this browser."); }
   }
   function clearTest() {
+    try { localStorage.removeItem(TEST_KEY_PREFIX + selectedFieldId); }
+    catch {setError("Could not clear the saved test in this browser.");return;}
+    setError("");
     setTest(EMPTY_TEST);
-    try { localStorage.removeItem(TEST_KEY_PREFIX + selectedFieldId); } catch {}
     setTestSaved(false);
   }
 
   const sand = profile.effective.sand, silt = profile.effective.silt, clay = profile.effective.clay;
   const textureSum = [sand, silt, clay].every(Number.isFinite) ? sand + silt + clay : null;
-  const textureWarning = textureSum !== null && Math.abs(textureSum - 100) > 5 && profile.origin.sand === "farmer";
+  const textureWarning = textureSum !== null && Math.abs(textureSum - 100) > 5 && ["sand","silt","clay"].some(k=>profile.origin[k]==="farmer");
 
   return (
     <main className="vi-page">
@@ -253,7 +233,7 @@ export default function SoilHealthIntelligence() {
                 </select>
               </label>
               <div className="vi-selected-summary"><span className="vi-summary-icon"><Icon name="map" size={17}/></span><div><strong>{selectedName}</strong><small>{selectedArea}</small></div></div>
-              <button type="button" className="vi-run-button" onClick={runAnalysis} disabled={loading || !selectedField}><Icon name={loading ? "refresh" : "layers"} size={17}/>{loading ? "Reading soil and water data…" : "Read this field"}</button>
+              <button type="button" className="vi-run-button" onClick={runAnalysis} disabled={loading || !!deepLoading || !selectedField}><Icon name={loading ? "refresh" : "layers"} size={17}/>{loading ? "Reading soil and water data…" : "Read this field"}</button>
               {error && <div className="vi-error" role="alert"><Icon name="info" size={17}/><span>{error}</span></div>}
 
               <div className="vi-panel-divider"/>
@@ -267,7 +247,7 @@ export default function SoilHealthIntelligence() {
                 <label>Clay (%)<input type="number" step="1" min="0" max="100" inputMode="decimal" value={test.clay} onChange={(e) => updateTest("clay", e.target.value)}/></label>
                 <label>Bulk density (g/cm³)<input type="number" step="0.01" min="0.5" max="2.2" inputMode="decimal" value={test.bulkDensity} onChange={(e) => updateTest("bulkDensity", e.target.value)} placeholder="e.g. 1.35"/></label>
               </div>
-              {textureWarning && <div className="vi-error" role="alert"><Icon name="info" size={17}/><span>Sand + silt + clay add up to {textureSum.toFixed(0)}%, not 100%. Check your lab report; the texture class normalises them.</span></div>}
+              {textureWarning && <div className="vi-error" role="alert"><Icon name="info" size={17}/><span>Sand + silt + clay add up to {textureSum.toFixed(0)}%, not 100%. Check your lab report. Texture is excluded until the sum is within five points of 100%.</span></div>}
               <div className="sh-form-actions"><button type="button" className="vi-primary-button" onClick={saveTest}>{testSaved ? "Saved in this browser ✓" : "Save for this field"}</button><button type="button" className="sh-link-button" onClick={clearTest}>Clear</button></div>
               <div className="vi-source-note"><Icon name="info" size={15}/><p>Soil-test values are stored only in this browser, per field. Enter organic carbon as a percentage, as most labs report it (1% = 10 g/kg).</p></div>
             </aside>
@@ -289,7 +269,7 @@ export default function SoilHealthIntelligence() {
                   {resultInfo.warnings?.map((warning) => <div className="sh-service-notice" role="status" key={warning}><span className="sh-service-notice-icon"><Icon name="info" size={17}/></span><div><strong>{warning.includes("showing the coarser MERRA-2") ? "Using a broader NASA water dataset" : "Some data is temporarily unavailable"}</strong><p>{warning}</p></div></div>)}
 
                   {(layers || hasFarmerValues) && <div className="vi-metrics-grid">
-                    <article className="vi-metric-card"><span>TEXTURE (TOPSOIL)</span><strong className="sh-metric-text">{profile.texture || "—"}</strong><small>{Number.isFinite(sand) ? `${sand.toFixed(0)}% sand · ${silt.toFixed(0)}% silt · ${clay.toFixed(0)}% clay` : "Needs sand, silt and clay."}</small></article>
+                    <article className="vi-metric-card"><span>TEXTURE (TOPSOIL)</span><strong className="sh-metric-text">{profile.texture || "—"}</strong><small>{textureSum !== null ? `${sand.toFixed(0)}% sand · ${silt.toFixed(0)}% silt · ${clay.toFixed(0)}% clay` : "Needs sand, silt and clay."}</small></article>
                     <article className="vi-metric-card"><span>ORGANIC CARBON</span><strong>{profile.ratings.soc ? profile.ratings.soc.label : "—"}</strong><small>{profile.ratings.soc ? `${profile.ratings.soc.detail} (${profile.origin.soc === "farmer" ? "your test" : "mapped estimate"}).` : "No value available."}</small></article>
                     <article className="vi-metric-card"><span>SOIL pH</span><strong>{Number.isFinite(profile.effective.phh2o) ? profile.effective.phh2o.toFixed(1) : "—"}</strong><small>{profile.ratings.ph ? `${profile.ratings.ph.label}. ${profile.origin.phh2o === "farmer" ? "Your test." : "mapped estimate."}` : "No value available."}</small></article>
                     <article className="vi-metric-card"><span>BULK DENSITY</span><strong>{Number.isFinite(profile.effective.bdod) ? profile.effective.bdod.toFixed(2) : "—"}</strong><small>{profile.ratings.bulkDensity ? `${profile.ratings.bulkDensity.label} (kg/dm³). ${profile.origin.bdod === "farmer" ? "Your test." : "mapped estimate."}` : "No value available."}</small></article>
@@ -305,8 +285,8 @@ export default function SoilHealthIntelligence() {
                       </div>
                     </div>
                     <div className="vi-story-grid">
-                      <article className="vi-story-cell"><span>THE SOIL'S TEXTURE</span><strong>{profile.texture || "Texture not yet known"}</strong><p>{Number.isFinite(sand) ? `The topsoil estimate is ${sand.toFixed(0)}% sand, ${silt.toFixed(0)}% silt and ${clay.toFixed(0)}% clay. Texture influences how quickly water drains, how much it can hold and how roots move through the soil.` : "Sand, silt and clay values are not available yet. Add a soil test to complete this part of the story."}</p></article>
-                      <article className="vi-story-cell"><span>THE SOIL'S ORGANIC FOUNDATION</span><strong>{profile.ratings.soc?.label || "No carbon result"}</strong><p>{profile.ratings.soc ? `${profile.ratings.soc.detail}. Organic carbon is one clue about the soil's organic matter; it does not by itself measure all aspects of soil fertility or biological activity.` : "Organic carbon was not available in this profile. A laboratory soil test can provide a more direct measurement."}</p></article>
+                      <article className="vi-story-cell"><span>THE SOIL&apos;S TEXTURE</span><strong>{profile.texture || "Texture not yet known"}</strong><p>{textureSum !== null ? `The topsoil estimate is ${sand.toFixed(0)}% sand, ${silt.toFixed(0)}% silt and ${clay.toFixed(0)}% clay. Texture influences how quickly water drains, how much it can hold and how roots move through the soil.` : "Sand, silt and clay values are not available yet. Add a soil test to complete this part of the story."}</p></article>
+                      <article className="vi-story-cell"><span>THE SOIL&apos;S ORGANIC FOUNDATION</span><strong>{profile.ratings.soc?.label || "No carbon result"}</strong><p>{profile.ratings.soc ? `${profile.ratings.soc.detail}. Organic carbon is one clue about the soil's organic matter; it does not by itself measure all aspects of soil fertility or biological activity.` : "Organic carbon was not available in this profile. A laboratory soil test can provide a more direct measurement."}</p></article>
                       <article className="vi-story-cell"><span>THE CHEMICAL SETTING</span><strong>{Number.isFinite(profile.effective.phh2o) ? `pH ${profile.effective.phh2o.toFixed(1)}` : "pH not available"}</strong><p>{Number.isFinite(profile.effective.phh2o) ? "Soil pH influences nutrient availability and the suitability of different crops. The best range depends on the crop and local conditions." : "A pH result is needed before drawing conclusions about acidity or alkalinity."}</p></article>
                       <article className="vi-story-cell"><span>WHAT MAY NEED ATTENTION</span><strong>{profile.limitations?.length ? `${profile.limitations.length} point${profile.limitations.length === 1 ? "" : "s"} to review` : "No flagged limitation"}</strong><p>{profile.limitations?.length ? "The evidence panel below explains each flagged property, why it may matter and what to consider when comparing rotations. These are prompts for investigation, not proof of a field problem." : "The available indicators have not flagged a major limitation. This does not rule out nutrient deficiencies, salinity or local variation that these datasets do not measure."}</p></article>
                     </div>

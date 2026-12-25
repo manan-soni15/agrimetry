@@ -10,7 +10,7 @@ const START_YEAR = 2001;
 // Daily series as two aligned arrays starting 1 Jan of the first year (null = missing).
 function compactDaily(payload, startYear, endYear) {
   const parameter = payload?.properties?.parameter;
-  if (!parameter?.T2M_MAX || !parameter?.PRECTOTCORR) return null;
+  if (!parameter?.T2M_MAX && !parameter?.PRECTOTCORR) return null;
   const tmax = [];
   const rain = [];
   const round = (value) => (Number.isFinite(value) && value > -900 ? Math.round(value * 10) / 10 : null);
@@ -18,11 +18,11 @@ function compactDaily(payload, startYear, endYear) {
     const days = new Date(Date.UTC(year, 1, 29)).getUTCMonth() === 1 ? 366 : 365;
     for (let d = 0; d < days; d += 1) {
       const date = new Date(Date.UTC(year, 0, 1 + d)).toISOString().slice(0, 10).replaceAll("-", "");
-      tmax.push(round(parameter.T2M_MAX[date]));
-      rain.push(round(parameter.PRECTOTCORR[date]));
+      tmax.push(round(parameter.T2M_MAX?.[date]));
+      rain.push(round(parameter.PRECTOTCORR?.[date]));
     }
   }
-  return { startYear, endYear, tmax, rain };
+  return tmax.some(Number.isFinite) || rain.some(Number.isFinite) ? { startYear, endYear, tmax, rain } : null;
 }
 
 export async function GET(request) {
@@ -72,7 +72,7 @@ export async function GET(request) {
       location: { latitude, longitude },
       parameter: { T2M: parameter.T2M, PRECTOTCORR: parameter.PRECTOTCORR, GWETROOT: parameter.GWETROOT || {} },
       daily: compactDaily(dailyPayload, START_YEAR, endYear),
-      note: "Gridded model estimates for the cell containing the field centre; monthly means (rainfall converted from mm/day). Daily maximum temperature and rainfall are included for heat and dry-spell counts.",
+      note: "Gridded model estimates for the cell containing the field centre; monthly means with rainfall in mm/day. Daily maxima and rain are optional.",
     }, { headers: { "Cache-Control": "public, s-maxage=604800, stale-while-revalidate=2592000" } });
   } catch (error) {
     console.error("Climate history request failed:", error);

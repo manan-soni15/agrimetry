@@ -48,3 +48,16 @@
 .sh-service-notice strong { display: block; margin: 1px 0 3px; color: #34513a; font-size: 12px; font-weight: 750; letter-spacing: .01em; }
 .sh-service-notice p { margin: 0; color: #687763; font-size: 12px; line-height: 1.55; }
 @media (max-width: 640px) { .sh-service-notice { padding: 10px 11px; gap: 8px; } .sh-service-notice p { font-size: 11px; } }
+
+.ro-inputs { min-width: 0; padding: 0; margin: 0; border: 0; display: flex; flex-direction: column; gap: 16px; }
+.ro-card-label { display: block; padding-right: 59px; line-height: 1.5; }
+.ro-split { display: block; margin: 4px 0; font-size: 12px; line-height: 1.5; font-weight: 600; color: #416147; }
+.ro-resilience { min-width: 0; font-size: 13px; line-height: 1.6; color: #43543e; }
+.ro-resilience p, .ro-resilience details { margin: 10px 0 0; }
+.ro-resilience summary { cursor: pointer; color: #2f4d33; font-weight: 700; }
+.ro-resilience ol { padding-left: 18px; }
+@media print {
+  .ro-resilience .vi-table-scroll { overflow: visible; }
+  .ro-resilience .vi-table-scroll table { min-width: 0; width: 100%; table-layout: fixed; }
+  .ro-resilience .vi-table-scroll :is(th,td) { white-space: normal; overflow-wrap: anywhere; font-size: 8pt; padding: 4px; }
+}

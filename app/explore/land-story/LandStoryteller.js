@@ -1,7 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import FieldWorkspace from "../FieldWorkspace";
+import { fieldKey,readStored,sameBoundary } from "@/lib/rotation/snapshot";
+import { useMemo, useState } from "react";
 
 const CACHE_KEY = "agrimetry:completed-vegetation-analysis:v1";
 
@@ -20,7 +22,13 @@ function Icon({ name }) {
 }
 
 export default function LandStoryteller() {
-  const [analysis, setAnalysis] = useState(null);
+  return <FieldWorkspace component={Story}/>;
+}
+function Story({field,selectedFieldId}) {
+  const [analysis]=useState(()=>{
+    const cached=readStored("agrimetry:vegetation:v2:"+selectedFieldId) || readStored(CACHE_KEY);
+    return field && fieldKey(cached?.field)===fieldKey(field) && sameBoundary(cached?.field?.geometry,field?.geometry) ? cached : null;
+  });
   const [story, setStory] = useState(null);
   const [evidence, setEvidence] = useState([]);
   const [active, setActive] = useState(0);
@@ -31,11 +39,6 @@ export default function LandStoryteller() {
   const [answer, setAnswer] = useState("");
   const [asking, setAsking] = useState(false);
   const [answers, setAnswers] = useState([]);
-
-  useEffect(() => {
-    try { setAnalysis(JSON.parse(localStorage.getItem(CACHE_KEY) || "null")); }
-    catch { setAnalysis(null); }
-  }, []);
 
   const fieldName = analysis?.field?.properties?.fieldName || analysis?.field?.properties?.name || "Your selected field";
   const ndviMonths = useMemo(() => analysis?.result?.monthly?.filter((item) => Number.isFinite(item?.meanNdvi)).length || 0, [analysis]);

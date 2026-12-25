@@ -1,11 +1,11 @@
 "use client";
+import FieldWorkspace from "../FieldWorkspace";
+import { fieldKey } from "@/lib/rotation/snapshot";
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { area as calculateArea } from "@turf/area";
 
-const FIELDS_KEY = "agrimetry:global-farm-map:v1";
-const SELECTED_FIELD_KEY = "agrimetry:vegetation:selected-field:v1";
 const PALETTE = ["#8f552e", "#c79d57", "#e6dca5", "#a8bd75", "#56864b", "#245b38"];
 const MIN_SENTINEL_DATE = "2015-06-27";
 
@@ -41,9 +41,6 @@ function getAllOuterCoordinates(feature) {
   return [];
 }
 
-function fieldKey(feature, index = 0) {
-  return String(feature?.id || feature?.properties?.fieldName || `field-${index}`);
-}
 
 function areaLabel(feature) {
   try {
@@ -267,15 +264,17 @@ function NdviChart({ data, previous }) {
 }
 
 export default function VegetationIntelligence() {
-  const mapContainerRef = useRef(null);
-  const mapRef = useRef(null);
-  const maplibreRef = useRef(null);
-  const basemapRef = useRef("satellite");
-  const [fields, setFields] = useState([]);
-  const [selectedFieldId, setSelectedFieldId] = useState("");
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
-  const [todayDate, setTodayDate] = useState("");
+  return <FieldWorkspace component={FieldPanel}/>;
+}
+
+function FieldPanel({fields,selectedFieldId,selectField}) {
+  const mapContainerRef=useRef(null);
+  const mapRef=useRef(null);
+  const maplibreRef=useRef(null);
+  const basemapRef=useRef("satellite");
+  const [startDate, setStartDate] = useState(()=>{const d=new Date(); d.setDate(1); d.setMonth(d.getMonth()-11); return dateForInput(d);});
+  const [endDate, setEndDate] = useState(()=>dateForInput(new Date()));
+  const [todayDate] = useState(()=>dateForInput(new Date()));
   const [cloudLimit, setCloudLimit] = useState(70);
   const [loading, setLoading] = useState(false);
   const [loadingStage, setLoadingStage] = useState(0);
@@ -293,45 +292,19 @@ export default function VegetationIntelligence() {
   const [previousLoading, setPreviousLoading] = useState(false);
   const [previousError, setPreviousError] = useState("");
   const runIdRef = useRef(0);
-
-  useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(FIELDS_KEY) || "[]");
-      const selected = JSON.parse(localStorage.getItem(SELECTED_FIELD_KEY) || "null");
-      const safeFields = Array.isArray(stored) ? stored.filter((feature) => ["Polygon", "MultiPolygon"].includes(feature?.geometry?.type)) : [];
-      if (selected?.geometry && !safeFields.some((feature) => String(feature.id) === String(selected.id))) safeFields.unshift(selected);
-      setFields(safeFields);
-      if (selected?.geometry) setSelectedFieldId(fieldKey(selected));
-      else if (safeFields.length) setSelectedFieldId(fieldKey(safeFields[0], 0));
-    } catch (readError) {
-      console.warn("Could not read saved Agrimetry field boundaries:", readError);
-      setError("Saved field boundaries could not be read. Return to the Global Farm Map and save the field again.");
-    }
-
-    const end = new Date();
-    const start = new Date();
-    start.setMonth(start.getMonth() - 12);
-    setEndDate(dateForInput(end));
-    setTodayDate(dateForInput(end));
-    setStartDate(dateForInput(start));
-  }, []);
+  useEffect(()=>()=>{runIdRef.current++;},[]);
 
   // The public STAC/COG service does not expose server-side progress events.
   // This timer shows honest elapsed time and indicative processing stages,
   // not a fabricated percentage-complete value.
   useEffect(() => {
-    if (!loading) {
-      setElapsedSeconds(0);
-      setLoadingStage(0);
-      return undefined;
-    }
+    if (!loading) return undefined;
     const startedAt = Date.now();
     const updateElapsed = () => {
       const seconds = Math.floor((Date.now() - startedAt) / 1000);
       setElapsedSeconds(seconds);
       setLoadingStage(seconds < 10 ? 0 : seconds < 24 ? 1 : seconds < 42 ? 2 : seconds < 68 ? 3 : 4);
     };
-    updateElapsed();
     const timer = window.setInterval(updateElapsed, 1000);
     return () => window.clearInterval(timer);
   }, [loading]);
@@ -439,8 +412,6 @@ export default function VegetationIntelligence() {
       }
     }
 
-    setMapReady(false);
-    setMapError("");
     createMap();
     return () => {
       alive = false;
@@ -601,6 +572,11 @@ export default function VegetationIntelligence() {
       setError("Choose the observation start and end dates.");
       return;
     }
+    setElapsedSeconds(0);
+    setLoadingStage(0);
+    if (!startDate || !endDate || startDate>endDate || startDate<MIN_SENTINEL_DATE || endDate>todayDate) {
+      setError("Choose valid observation dates in chronological order, ending no later than today.");return;
+    }
     setLoading(true);
     setError("");
     setMapError("");
@@ -612,11 +588,12 @@ export default function VegetationIntelligence() {
     const runId = runIdRef.current;
     try {
       const payload = await requestVegetation(selectedField, startDate, endDate);
+      if (runId!==runIdRef.current) return;
       setResult(payload);
       try {
-        localStorage.setItem("agrimetry:completed-vegetation-analysis:v1", JSON.stringify({
+        localStorage.setItem("agrimetry:vegetation:v2:"+selectedFieldId, JSON.stringify({
           field: selectedField,
-          result: { summary: payload.summary, monthly: payload.monthly, phenology: payload.phenology || null, lowVegetation: payload.lowVegetation || null, fieldVariability: payload.fieldVariability || null, hlsHistory: payload.hlsHistory || null },
+          result: { summary: payload.summary, monthly: payload.monthly, phenology: payload.phenology || null, lowVegetation: payload.lowVegetation ? {...payload.lowVegetation,imageDataUrl:undefined} : null, fieldVariability: payload.fieldVariability ? {...payload.fieldVariability,zonesImageDataUrl:undefined} : null, hlsHistory: payload.hlsHistory || null },
           startDate, endDate, completedAt: new Date().toISOString(),
         }));
       } catch (storageError) { console.warn("Could not save completed field analysis for Land Storyteller:", storageError); }
@@ -630,23 +607,6 @@ export default function VegetationIntelligence() {
     }
   }
 
-  function selectField(id) {
-    const feature = fields.find((item, index) => fieldKey(item, index) === id);
-    setSelectedFieldId(id);
-    try {
-      const cached = JSON.parse(localStorage.getItem("agrimetry:completed-vegetation-analysis:v1") || "null");
-      if (JSON.stringify(cached?.field?.geometry || null) !== JSON.stringify(feature?.geometry || null)) localStorage.removeItem("agrimetry:completed-vegetation-analysis:v1");
-    } catch {}
-    runIdRef.current += 1;
-    setResult(null);
-    setPreviousResult(null);
-    setPreviousError("");
-    setPreviousLoading(false);
-    setError("");
-    if (feature) {
-      try { localStorage.setItem(SELECTED_FIELD_KEY, JSON.stringify(feature)); } catch {}
-    }
-  }
 
   function switchBasemap(nextBasemap) {
     basemapRef.current = nextBasemap;
@@ -700,12 +660,14 @@ export default function VegetationIntelligence() {
 
               <div className="vi-panel-divider"/>
               <div className="vi-panel-heading"><span className="vi-section-number">02</span><div><small>OBSERVATION WINDOW</small><h2>Choose a period</h2></div></div>
+              <fieldset className="vi-window-settings" disabled={loading} onChangeCapture={()=>{setResult(null);setError("");runIdRef.current++;setPreviousResult(null);setPreviousError("");setPreviousLoading(false);}}>
               <div className="vi-date-grid">
                 <label>From<input type="date" min={MIN_SENTINEL_DATE} max={endDate || undefined} value={startDate} onChange={(event) => setStartDate(event.target.value)}/></label>
                 <label>To<input type="date" min={startDate || MIN_SENTINEL_DATE} max={todayDate || undefined} value={endDate} onChange={(event) => setEndDate(event.target.value)}/></label>
               </div>
               <div className="vi-cloud-control"><div><label htmlFor="vi-cloud-limit">Scene cloud threshold</label><strong>{cloudLimit}%</strong></div><input id="vi-cloud-limit" type="range" min="10" max="90" step="5" value={cloudLimit} onChange={(event) => setCloudLimit(event.target.value)}/><small>Scenes with a higher metadata cloud percentage are excluded. Pixel-level cloud and shadow masking is applied separately using SCL.</small></div>
               <label className="vi-check-row"><input type="checkbox" checked={compareSeasons} onChange={(event) => setCompareSeasons(event.target.checked)}/><span>Compare with the same months last year<small>Runs a second analysis for the previous year after the main report. This takes extra time.</small></span></label>
+              </fieldset>
               <button type="button" className="vi-run-button" onClick={runAnalysis} disabled={loading || !selectedField || !startDate || !endDate}><Icon name={loading ? "refresh" : "leaf"} size={17}/>{loading ? "Analysing Sentinel-2 scenes…" : "Run vegetation analysis"}</button>
               {error && <div className="vi-error" role="alert"><Icon name="info" size={17}/><span>{error}</span></div>}
               <div className="vi-source-note"><Icon name="info" size={15}/><p>Sentinel-2 is an ESA/Copernicus mission, not a NASA mission. Agrimetry discovers public Level-2A scenes through Element 84 Earth Search and processes their public Cloud-Optimized GeoTIFF assets directly. No Earth Engine account, API key or service-account environment variables are required for this main analysis. The optional historical HLS comparison uses NASA Earthdata and needs a server-side NASA_EARTHDATA_TOKEN.</p></div>

@@ -1,11 +1,11 @@
 "use client";
+import FieldWorkspace from "../FieldWorkspace";
+import { fieldKey } from "@/lib/rotation/snapshot";
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { area as calculateArea } from "@turf/area";
 
-const FIELDS_KEY = "agrimetry:global-farm-map:v1";
-const SELECTED_FIELD_KEY = "agrimetry:vegetation:selected-field:v1";
 const LEVEL_COLORS = ["#6e925f", "#d6b04a", "#e08a3c", "#c2412f"];
 const LEVEL_NAMES = ["Normal", "Watch", "Moderate", "Severe"];
 const GIBS_LAYERS = {
@@ -37,9 +37,6 @@ function Icon({ name, size = 18 }) {
 
 function fieldName(feature, index = 0) {
   return feature?.properties?.fieldName || feature?.properties?.name || `Field ${index + 1}`;
-}
-function fieldKey(feature, index = 0) {
-  return String(feature?.id || feature?.properties?.fieldName || `field-${index}`);
 }
 function outerCoordinates(feature) {
   const geometry = feature?.geometry;
@@ -80,10 +77,11 @@ function defaultGibsDate() {
 }
 
 function describeStatus(summary) {
-  const level = summary.latestLevel ?? 0;
+  const level=summary.latestLevel;
+  if (!Number.isFinite(level)) return {title:"Water stress is unrated",text:"Insufficient weather or wetness data for this period."};
   const month = formatMonth(summary.latestMonth);
   const reasons = summary.latestReasons?.length ? ` Main signals: ${summary.latestReasons.join("; ")}.` : "";
-  if (level === 0) return { title: "No water-stress signal this month", text: `For ${month}, rainfall and root-zone wetness are within this location's usual range.${reasons}` };
+  if (level === 0) return { title: "No water-stress signal this month", text: `For ${month}, available indicators do not show unusual dryness.${reasons}` };
   if (level === 1) return { title: "Early signs of dryness — keep watching", text: `For ${month}, conditions are drier than usual in at least one measure.${reasons}` };
   if (level === 2) return { title: "Moderate water-stress signal", text: `For ${month}, several indicators point to drier-than-normal conditions.${reasons} Check soil moisture in the field.` };
   return { title: "Severe water-stress signal", text: `For ${month}, rainfall and soil wetness are well below this location's normal.${reasons} Verify with a field check and local advice.` };
@@ -117,7 +115,7 @@ function StressTimeline({ months }) {
         {months.map((m, i) => Number.isFinite(m.rootWetness) && <circle key={m.month} cx={x(i)} cy={y(m.rootWetness)} r="4" fill="#315f3d" stroke="#fbf9f3" strokeWidth="2"><title>{formatMonth(m.month)}: wetness {wet(m.rootWetness)} (normal {wet(m.rootWetnessNormal)})</title></circle>)}
         {months.map((m, i) => (
           <g key={`band-${m.month}`}>
-            <rect x={left + step * i + 2} y={height - bottom + 8} width={step - 4} height="20" rx="4" fill={LEVEL_COLORS[m.stressLevel]} opacity={m.partial ? 0.7 : 1}><title>{formatMonth(m.month)}: {m.stressLabel}{m.reasons.length ? ` — ${m.reasons.join("; ")}` : ""}</title></rect>
+            <rect x={left + step * i + 2} y={height - bottom + 8} width={step - 4} height="20" rx="4" fill={LEVEL_COLORS[m.stressLevel] ?? "#9e9e94"} opacity={m.partial ? 0.7 : 1}><title>{formatMonth(m.month)}: {m.stressLabel}{m.reasons.length ? ` — ${m.reasons.join("; ")}` : ""}</title></rect>
             <text x={x(i)} y={height - 14} textAnchor="middle" fill="#858c7c" fontSize="10">{formatMonth(m.month)}</text>
           </g>
         ))}
@@ -177,11 +175,13 @@ function RainChart({ months }) {
 }
 
 export default function WaterStressIntelligence() {
-  const mapContainerRef = useRef(null);
-  const mapRef = useRef(null);
-  const maplibreRef = useRef(null);
-  const [fields, setFields] = useState([]);
-  const [selectedFieldId, setSelectedFieldId] = useState("");
+  return <FieldWorkspace component={FieldPanel}/>;
+}
+
+function FieldPanel({fields,selectedFieldId,selectField}) {
+  const mapContainerRef=useRef(null);
+  const mapRef=useRef(null);
+  const maplibreRef=useRef(null);
   const [months, setMonths] = useState(12);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
@@ -189,26 +189,9 @@ export default function WaterStressIntelligence() {
   const [mapReady, setMapReady] = useState(false);
   const [mapError, setMapError] = useState("");
   const [gibsLayer, setGibsLayer] = useState("SMAP_L4_Analyzed_Root_Zone_Soil_Moisture");
-  const [gibsDate, setGibsDate] = useState("");
+  const [gibsDate, setGibsDate] = useState(defaultGibsDate);
   const [gibsOn, setGibsOn] = useState(true);
-  const [maxGibsDate, setMaxGibsDate] = useState("");
-
-  useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(FIELDS_KEY) || "[]");
-      const selected = JSON.parse(localStorage.getItem(SELECTED_FIELD_KEY) || "null");
-      const safe = Array.isArray(stored) ? stored.filter((f) => ["Polygon", "MultiPolygon"].includes(f?.geometry?.type)) : [];
-      if (selected?.geometry && !safe.some((f) => String(f.id) === String(selected.id))) safe.unshift(selected);
-      setFields(safe);
-      if (selected?.geometry) setSelectedFieldId(fieldKey(selected));
-      else if (safe.length) setSelectedFieldId(fieldKey(safe[0], 0));
-    } catch {
-      setError("Saved field boundaries could not be read. Return to the Global Farm Map and save the field again.");
-    }
-    setGibsDate(defaultGibsDate());
-    const today = new Date();
-    setMaxGibsDate(`${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`);
-  }, []);
+  const [maxGibsDate] = useState(()=>new Date().toISOString().slice(0,10));
 
   const selectedIndex = fields.findIndex((f, i) => fieldKey(f, i) === selectedFieldId);
   const selectedField = selectedIndex >= 0 ? fields[selectedIndex] : null;
@@ -273,8 +256,6 @@ export default function WaterStressIntelligence() {
         setMapError("The map could not be initialized. Check the browser console for details.");
       }
     }
-    setMapReady(false);
-    setMapError("");
     createMap();
     return () => {
       alive = false;
@@ -289,7 +270,6 @@ export default function WaterStressIntelligence() {
     if (!map || !mapReady || !gibsDate) return;
     if (map.getLayer("ws-gibs")) map.removeLayer("ws-gibs");
     if (map.getSource("ws-gibs")) map.removeSource("ws-gibs");
-    setMapError("");
     if (!gibsOn) return;
     map.addSource("ws-gibs", {
       type: "raster",
@@ -326,15 +306,6 @@ export default function WaterStressIntelligence() {
     }
   }
 
-  function selectField(id) {
-    const feature = fields.find((item, index) => fieldKey(item, index) === id);
-    setSelectedFieldId(id);
-    setResult(null);
-    setError("");
-    if (feature) {
-      try { localStorage.setItem(SELECTED_FIELD_KEY, JSON.stringify(feature)); } catch {}
-    }
-  }
 
   const s = result?.summary;
   const satelliteContext = result?.satelliteContext || null;
@@ -378,7 +349,7 @@ export default function WaterStressIntelligence() {
               <div className="vi-panel-divider"/>
               <div className="vi-panel-heading"><span className="vi-section-number">02</span><div><small>PERIOD</small><h2>How far back?</h2></div></div>
               <label className="vi-field-label">Months to analyse
-                <select value={months} onChange={(event) => setMonths(Number(event.target.value))}>
+                <select disabled={loading} value={months} onChange={(event) => {setResult(null); setMonths(Number(event.target.value));}}>
                   {[6, 9, 12].map((n) => <option key={n} value={n}>Last {n} months</option>)}
                 </select>
               </label>
@@ -394,11 +365,11 @@ export default function WaterStressIntelligence() {
                 <div className="vi-map-card-head">
                   <div className="ws-map-heading"><span className="vi-overline">NASA SATELLITE CONTEXT · ACTIVE FIELD</span><h2>{selectedName}</h2><div className="ws-map-field-meta"><strong>{selectedArea}</strong>{selectedCentre && <span>{selectedCentre.latitude.toFixed(4)}°, {selectedCentre.longitude.toFixed(4)}°</span>}</div><small>{GIBS_LAYERS[gibsLayer].label} · {gibsDate || "—"}</small></div>
                   <div className="vi-map-controls ws-map-controls">
-                    <select aria-label="NASA GIBS layer" value={gibsLayer} onChange={(event) => setGibsLayer(event.target.value)}>
+                    <select aria-label="NASA GIBS layer" value={gibsLayer} onChange={(event) => {setMapError("");setGibsLayer(event.target.value);}}>
                       {Object.entries(GIBS_LAYERS).map(([id, layer]) => <option key={id} value={id}>{layer.label}</option>)}
                     </select>
-                    <input aria-label="Imagery date" type="date" min="2015-03-31" max={maxGibsDate || undefined} value={gibsDate} onChange={(event) => setGibsDate(event.target.value)}/>
-                    <button type="button" className={`vi-layer-toggle ${gibsOn ? "active" : ""}`} onClick={() => setGibsOn((v) => !v)}>Layer {gibsOn ? "On" : "Off"}</button>
+                    <input aria-label="Imagery date" type="date" min="2015-03-31" max={maxGibsDate || undefined} value={gibsDate} onChange={(event) => {setMapError("");setGibsDate(event.target.value);}}/>
+                    <button type="button" className={`vi-layer-toggle ${gibsOn ? "active" : ""}`} onClick={() => {setMapError("");setGibsOn((v) => !v);}}>Layer {gibsOn ? "On" : "Off"}</button>
                   </div>
                 </div>
                 <div className="vi-map-wrap"><div ref={mapContainerRef} className="vi-map-canvas"/>{!mapReady && <div className="vi-map-loading"><span className="vi-spinner"/><strong>Preparing selected field</strong></div>}{mapError && <div className="vi-map-error">{mapError}</div>}</div>
@@ -411,14 +382,14 @@ export default function WaterStressIntelligence() {
                 <>
                   <div className="vi-result-heading"><div><span className="vi-overline">03 / YOUR WATER REPORT</span><h2>How thirsty has your field been?</h2><p>{formatPowerDate(result.period.start)} to {formatPowerDate(result.period.end)} · compared with {result.baseline.startYear}–{result.baseline.endYear}</p></div><span className="vi-live-badge"><i/> ANALYSIS COMPLETE</span></div>
 
-                  <section className={`vi-story-panel ws-status ws-level-${s.latestLevel ?? 0}`}>
-                    <div className="vi-story-intro"><span className="vi-story-leaf" style={{ background: LEVEL_COLORS[s.latestLevel ?? 0] }}><Icon name="drop" size={21}/></span><div><span className="vi-overline">CURRENT SIGNAL · {(s.latestLabel || "").toUpperCase()}</span><h2>{status.title}</h2><p>{status.text}</p></div></div>
+                  <section className={`vi-story-panel ws-status ws-level-${s.latestLevel ?? "unknown"}`}>
+                    <div className="vi-story-intro"><span className="vi-story-leaf" style={{ background: LEVEL_COLORS[s.latestLevel] ?? "#9e9e94" }}><Icon name="drop" size={21}/></span><div><span className="vi-overline">CURRENT SIGNAL · {(s.latestLabel || "").toUpperCase()}</span><h2>{status.title}</h2><p>{status.text}</p></div></div>
                   </section>
 
                   <div className="vi-metrics-grid">
                     <article className="vi-metric-card"><span>ROOT-ZONE WETNESS</span><strong>{wet(s.latestRootWetness)}</strong><small>Fraction 0 (dry) to 1 (saturated), latest value on {formatPowerDate(s.latestRootWetnessDate)}.</small></article>
-                    <article className="vi-metric-card"><span>RAIN, LAST 30 DAYS</span><strong>{mm(s.last30?.rainMm)}</strong><small>{s.last30?.rainRatio != null ? `${pct(s.last30.rainRatio)} of the ${mm(s.last30.normalRainMm)} normal for these days.` : "Normal rainfall is too low in this season for a reliable percentage."}</small></article>
-                    <article className="vi-metric-card"><span>DAYS SINCE MEANINGFUL RAIN</span><strong>{s.currentDrySpellDays}</strong><small>Days in a row below 1 mm. Longest dry spell this period: {s.longestDrySpell.days} days.</small></article>
+                    <article className="vi-metric-card"><span>RAIN, LAST 30 DAYS</span><strong>{mm(s.last30?.rainMm)}</strong><small>{s.last30?.rainRatio != null ? `${pct(s.last30.rainRatio)} of the ${mm(s.last30.normalRainMm)} normal for these days.` : "A full 30-day record or a reliable rainfall normal is missing."}</small></article>
+                    <article className="vi-metric-card"><span>DAYS SINCE MEANINGFUL RAIN</span><strong>{s.currentDrySpellDays ?? "—"}</strong><small>Days in a row below 1 mm. Longest observed run this period · {s.longestDrySpell.days ?? "—"} days. Missing days interrupt the count.</small></article>
                     <article className="vi-metric-card"><span>MONTHS WITH STRESS</span><strong>{s.stressMonthCount} / {s.totalMonths}</strong><small>Months rated Moderate or Severe.</small></article>
                   </div>
                   <div className="vi-metrics-grid">
@@ -460,7 +431,7 @@ export default function WaterStressIntelligence() {
                     </section>
                   </div>
 
-                  <section className="vi-white-panel vi-observation-table"><div className="vi-panel-title"><div><span className="vi-overline">07 / MONTHLY DETAIL</span><h2>Evidence by month</h2></div><span className="vi-panel-stamp">NASA POWER</span></div><div className="vi-table-scroll"><table><thead><tr><th>Month</th><th>Rating</th><th>Rain</th><th>Normal</th><th>% of normal</th><th>Root wetness</th><th>Normal wetness</th><th>Max temp</th><th>ET0</th><th>Rain − ET0</th><th>3-mo index</th></tr></thead><tbody>{result.monthly.map((m) => <tr key={m.month}><td>{formatMonth(m.month)}{m.partial ? " *" : ""}</td><td><b className="ws-dot" style={{ background: LEVEL_COLORS[m.stressLevel] }}/> {m.stressLabel}</td><td>{mm(m.rainMm)}</td><td>{mm(m.normalRainMm)}</td><td>{pct(m.rainRatio)}</td><td>{wet(m.rootWetness)}</td><td>{wet(m.rootWetnessNormal)}</td><td>{Number.isFinite(m.tmax) ? `${m.tmax.toFixed(1)}°C${Number.isFinite(m.tmaxAnomaly) ? ` (${m.tmaxAnomaly > 0 ? "+" : ""}${m.tmaxAnomaly.toFixed(1)})` : ""}` : "—"}</td><td>{mm(m.et0Mm)}</td><td>{Number.isFinite(m.waterBalanceMm) ? `${Math.round(m.waterBalanceMm)} mm` : "—"}</td><td>{Number.isFinite(m.spi3) ? m.spi3.toFixed(1) : "—"}</td></tr>)}</tbody></table></div><small className="vi-method-note">* Month with fewer days of data (most recent month, or NASA POWER lag). Normals are matched to the observed days.</small></section>
+                  <section className="vi-white-panel vi-observation-table"><div className="vi-panel-title"><div><span className="vi-overline">07 / MONTHLY DETAIL</span><h2>Evidence by month</h2></div><span className="vi-panel-stamp">NASA POWER</span></div><div className="vi-table-scroll"><table><thead><tr><th>Month</th><th>Rating</th><th>Rain</th><th>Normal</th><th>% of normal</th><th>Root wetness</th><th>Normal wetness</th><th>Max temp</th><th>ET0</th><th>Rain − ET0</th><th>3-mo index</th></tr></thead><tbody>{result.monthly.map((m) => <tr key={m.month}><td>{formatMonth(m.month)}{m.partial ? " *" : ""}</td><td><b className="ws-dot" style={{ background: LEVEL_COLORS[m.stressLevel] ?? "#9e9e94" }}/> {m.stressLabel}</td><td>{mm(m.rainMm)}</td><td>{mm(m.normalRainMm)}</td><td>{pct(m.rainRatio)}</td><td>{wet(m.rootWetness)}</td><td>{wet(m.rootWetnessNormal)}</td><td>{Number.isFinite(m.tmax) ? `${m.tmax.toFixed(1)}°C${Number.isFinite(m.tmaxAnomaly) ? ` (${m.tmaxAnomaly > 0 ? "+" : ""}${m.tmaxAnomaly.toFixed(1)})` : ""}` : "—"}</td><td>{mm(m.et0Mm)}</td><td>{Number.isFinite(m.waterBalanceMm) ? `${Math.round(m.waterBalanceMm)} mm` : "—"}</td><td>{Number.isFinite(m.spi3) ? m.spi3.toFixed(1) : "—"}</td></tr>)}</tbody></table></div><small className="vi-method-note">* Month with fewer days of data (most recent month, or NASA POWER lag). Normals are matched to the observed days.</small></section>
 
                   <section className="vi-caveats"><div><span className="vi-overline">READ THE DATA RESPONSIBLY</span><h3>What this can—and cannot—tell you.</h3></div><ul>{[...result.caveats, result.baseline.note, "How ratings are built: a month gains points for root-zone wetness well below normal, rainfall below 75% (or 50%) of normal or a dry three-month rainfall index (whichever is worse, counted once), very low absolute wetness, and, once, either daytime temperatures 2°C or more above normal or evaporative demand 10% above normal. Zero points is Normal, 1 Watch, 2–3 Moderate, 4 or more Severe."].map((item) => <li key={item}>{item}</li>)}</ul></section>
                   <div className="vi-source-footer"><span>DATA: NASA POWER (MERRA-2) · GPM IMERG · NASA GIBS imagery</span><span>{result.source.gridNote}</span><a href="https://power.larc.nasa.gov/docs/services/api/" target="_blank" rel="noreferrer">NASA POWER API <Icon name="external" size={12}/></a></div>

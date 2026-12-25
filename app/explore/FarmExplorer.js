@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 
 const PRIORITY_OPTIONS = [
   { id: 'water', label: 'Conserve water', icon: 'droplet' },
@@ -15,7 +15,7 @@ const FARM_PROFILE_KEY = 'agrimetry:farm-profile:v1';
 const DEEPER_INSIGHTS = [
   { code: 'VEGETATION', title: 'Crop greenness & growth', detail: 'Sentinel-2 NDVI, phenology and HLS historical context', icon: 'leaf', href: '/explore/vegetation', action: 'Open vegetation intelligence' },
   { code: 'SOIL', title: 'Soil condition', detail: 'SoilGrids properties with satellite soil-moisture context', icon: 'sprout', href: '/explore/soil-health', action: 'Open soil health' },
-  { code: 'WATER', title: 'Water stress & rainfall', detail: 'NASA POWER baseline with GPM rainfall and ECOSTRESS ET context', icon: 'droplet', href: '/explore/water-stress', action: 'Open water stress' },
+  { code: 'WATER', title: 'Water stress & rainfall', detail: 'NASA POWER baseline with GPM rainfall context', icon: 'droplet', href: '/explore/water-stress', action: 'Open water stress' },
 ];
 
 function Icon({ name, size = 18, strokeWidth = 1.7 }) {
@@ -327,7 +327,13 @@ function Dashboard({ farm, result, onEdit }) {
 }
 
 export default function FarmExplorer() {
-  const [farm, setFarm] = useState({
+  const hydrated = useSyncExternalStore(subscribe,()=>true,()=>false);
+  return hydrated ? <Profile/> : null;
+}
+const subscribe=()=>()=>{};
+function Profile() {
+  const [farm,setFarm]=useState(()=>{
+    const initial={
     name: 'My field',
     locationQuery: '',
     location: '',
@@ -341,6 +347,14 @@ export default function FarmExplorer() {
     irrigation: '',
     season: '',
     priorities: ['water', 'soil'],
+    };
+    try {
+      const value=JSON.parse(localStorage.getItem(FARM_PROFILE_KEY));
+      if (value && typeof value==="object" && !Array.isArray(value)) {
+        return {...initial,...value,priorities:Array.isArray(value.priorities)?value.priorities.filter(id=>PRIORITY_OPTIONS.some(o=>o.id===id)):initial.priorities};
+      }
+    } catch { /* An invalid profile can be replaced by the next save. */ }
+    return initial;
   });
   const [searchResults, setSearchResults] = useState([]);
   const [searchLoading, setSearchLoading] = useState(false);
@@ -349,36 +363,13 @@ export default function FarmExplorer() {
   const [error, setError] = useState('');
   const [result, setResult] = useState(null);
   const [activeNav, setActiveNav] = useState('overview');
-  const [farmProfileHydrated, setFarmProfileHydrated] = useState(false);
-
   useEffect(() => {
-    try {
-      const stored = localStorage.getItem(FARM_PROFILE_KEY);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          setFarm((current) => ({
-            ...current,
-            ...parsed,
-            priorities: Array.isArray(parsed.priorities) ? parsed.priorities.filter((item) => PRIORITY_OPTIONS.some((option) => option.id === item)) : current.priorities,
-          }));
-        }
-      }
-    } catch (storageError) {
-      console.warn('Saved farm profile could not be restored:', storageError);
-    } finally {
-      setFarmProfileHydrated(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!farmProfileHydrated) return;
     try {
       localStorage.setItem(FARM_PROFILE_KEY, JSON.stringify(farm));
     } catch (storageError) {
       console.warn('Farm profile could not be saved in this browser:', storageError);
     }
-  }, [farm, farmProfileHydrated]);
+  }, [farm]);
 
   async function handleSearch() {
     setSearchError('');

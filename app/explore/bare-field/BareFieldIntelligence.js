@@ -1,11 +1,11 @@
 "use client";
+import FieldWorkspace from "../FieldWorkspace";
+import { fieldKey } from "@/lib/rotation/snapshot";
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { area as calculateArea } from "@turf/area";
 
-const FIELDS_KEY = "agrimetry:global-farm-map:v1";
-const SELECTED_FIELD_KEY = "agrimetry:vegetation:selected-field:v1";
 const MIN_SENTINEL_DATE = "2015-06-27";
 const STATE_COLORS = { bare: "#8f552e", sparse: "#d6b04a", vegetated: "#4a7046", unknown: "#cfcabd" };
 const STATE_LABELS = { bare: "Bare / very little green", sparse: "Sparse cover", vegetated: "Green cover", unknown: "No clear reading" };
@@ -24,7 +24,6 @@ function Icon({ name, size = 18 }) {
 }
 
 const fieldName = (feature, index = 0) => feature?.properties?.fieldName || feature?.properties?.name || `Field ${index + 1}`;
-const fieldKey = (feature, index = 0) => String(feature?.id || feature?.properties?.fieldName || `field-${index}`);
 function areaLabel(feature) {
   try {
     const m2 = calculateArea(feature);
@@ -86,37 +85,18 @@ function buildStory(result) {
 }
 
 export default function BareFieldIntelligence() {
-  const [fields, setFields] = useState([]);
-  const [selectedFieldId, setSelectedFieldId] = useState("");
-  const [startDate, setStartDate] = useState("");
-  const [endDate, setEndDate] = useState("");
-  const [todayDate, setTodayDate] = useState("");
+  return <FieldWorkspace component={FieldPanel}/>;
+}
+
+function FieldPanel({fields,selectedFieldId,selectField}) {
+  const [startDate, setStartDate] = useState(()=>{const d=new Date(); d.setDate(1); d.setMonth(d.getMonth()-11); return dateForInput(d);});
+  const [endDate, setEndDate] = useState(()=>dateForInput(new Date()));
+  const [todayDate] = useState(()=>dateForInput(new Date()));
   const [cloudLimit, setCloudLimit] = useState(70);
   const [loading, setLoading] = useState(false);
   const [elapsed, setElapsed] = useState(0);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
-
-  useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(FIELDS_KEY) || "[]");
-      const selected = JSON.parse(localStorage.getItem(SELECTED_FIELD_KEY) || "null");
-      const safe = Array.isArray(stored) ? stored.filter((f) => ["Polygon", "MultiPolygon"].includes(f?.geometry?.type)) : [];
-      if (selected?.geometry && !safe.some((f) => String(f.id) === String(selected.id))) safe.unshift(selected);
-      setFields(safe);
-      if (selected?.geometry) setSelectedFieldId(fieldKey(selected));
-      else if (safe.length) setSelectedFieldId(fieldKey(safe[0], 0));
-    } catch {
-      setError("Saved field boundaries could not be read. Return to the Global Farm Map and save the field again.");
-    }
-    const end = new Date();
-    const start = new Date();
-    start.setMonth(start.getMonth() - 12);
-    start.setDate(start.getDate() + 1);
-    setEndDate(dateForInput(end));
-    setTodayDate(dateForInput(end));
-    setStartDate(dateForInput(start));
-  }, []);
 
   useEffect(() => {
     if (!loading) return undefined;
@@ -134,6 +114,9 @@ export default function BareFieldIntelligence() {
   async function runAnalysis(event) {
     event?.preventDefault();
     if (!selectedField) { setError("Choose or save a farm boundary on the Global Farm Map first."); return; }
+    if (!startDate || !endDate || startDate>endDate || startDate<MIN_SENTINEL_DATE || endDate>todayDate) {
+      setError("Choose valid observation dates in chronological order, ending no later than today.");return;
+    }
     setLoading(true);
     setError("");
     setResult(null);
@@ -154,13 +137,6 @@ export default function BareFieldIntelligence() {
     }
   }
 
-  function selectField(id) {
-    const feature = fields.find((item, index) => fieldKey(item, index) === id);
-    setSelectedFieldId(id);
-    setResult(null);
-    setError("");
-    if (feature) { try { localStorage.setItem(SELECTED_FIELD_KEY, JSON.stringify(feature)); } catch {} }
-  }
 
   const s = result?.summary;
   return (
@@ -202,11 +178,13 @@ export default function BareFieldIntelligence() {
               <div className="vi-selected-summary"><span className="vi-summary-icon"><Icon name="map" size={17}/></span><div><strong>{selectedName}</strong><small>{selectedArea}</small></div></div>
               <div className="vi-panel-divider"/>
               <div className="vi-panel-heading"><span className="vi-section-number">02</span><div><small>OBSERVATION WINDOW</small><h2>Choose a period</h2></div></div>
+              <fieldset className="vi-window-settings" disabled={loading} onChangeCapture={()=>{setResult(null);setError("");}}>
               <div className="vi-date-grid">
                 <label>From<input type="date" min={MIN_SENTINEL_DATE} max={endDate || undefined} value={startDate} onChange={(event) => setStartDate(event.target.value)}/></label>
                 <label>To<input type="date" min={startDate || MIN_SENTINEL_DATE} max={todayDate || undefined} value={endDate} onChange={(event) => setEndDate(event.target.value)}/></label>
               </div>
               <div className="vi-cloud-control"><div><label htmlFor="bf-cloud-limit">Scene cloud threshold</label><strong>{cloudLimit}%</strong></div><input id="bf-cloud-limit" type="range" min="10" max="90" step="5" value={cloudLimit} onChange={(event) => setCloudLimit(event.target.value)}/><small>A higher limit gives more months with a reading, but clearer scenes are preferred automatically.</small></div>
+              </fieldset>
               <button type="button" className="vi-run-button" onClick={runAnalysis} disabled={loading || !selectedField || !startDate || !endDate}><Icon name={loading ? "refresh" : "soil"} size={17}/>{loading ? "Analysing…" : "Detect bare periods"}</button>
               {error && <div className="vi-error" role="alert"><Icon name="info" size={17}/><span>{error}</span></div>}
               <div className="vi-source-note"><Icon name="info" size={15}/><p>Bare periods are inferred from low NDVI (below 0.20 bare, 0.20–0.35 sparse). NDVI cannot tell bare soil from stubble, fallow, water or a newly sown crop, so always check against your crop calendar.</p></div>

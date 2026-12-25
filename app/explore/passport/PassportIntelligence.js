@@ -1,16 +1,15 @@
 "use client";
+import FieldWorkspace from "../FieldWorkspace";
+import { fieldKey, readRun } from "@/lib/rotation/snapshot";
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { area as calculateArea } from "@turf/area";
-import { buildPassport } from "@/lib/passport/build";
+import { buildPassport, hashString } from "@/lib/passport/build";
 import { passportToMarkdown } from "@/lib/passport/export";
 import { CROPS } from "@/lib/rotation/crops";
 
-const FIELDS_KEY = "agrimetry:global-farm-map:v1";
-const SELECTED_FIELD_KEY = "agrimetry:vegetation:selected-field:v1";
-const TEST_KEY_PREFIX = "agrimetry:soil-test:v1:";
-const INPUTS_KEY = "agrimetry:rotation:inputs:v1";
+import ResiliencePanel, { ScoreSummary } from "../rotation/ResiliencePanel";
 const CLASS_ORDER = ["satellite", "model", "farmer", "reference", "derived"];
 const CROP_NAME = Object.fromEntries(CROPS.map((crop) => [crop.id, crop.name]));
 const STATUS_TEXT = { idle: "Waiting", loading: "Loading…", done: "Loaded", failed: "Unavailable", skipped: "Skipped" };
@@ -30,7 +29,6 @@ function Icon({ name, size = 18 }) {
 }
 
 const fieldName = (feature, index = 0) => feature?.properties?.fieldName || feature?.properties?.name || `Field ${index + 1}`;
-const fieldKey = (feature, index = 0) => String(feature?.id || feature?.properties?.fieldName || `field-${index}`);
 function areaHectares(feature) {
   try { return calculateArea(feature) / 10000; } catch { return null; }
 }
@@ -47,7 +45,6 @@ function fieldCentre(feature) {
   const lats = points.map((p) => Number(p[1]));
   return { longitude: (Math.min(...lons) + Math.max(...lons)) / 2, latitude: (Math.min(...lats) + Math.max(...lats)) / 2 };
 }
-const pct = (v) => (Number.isFinite(v) ? `${Math.round(v * 100)}%` : "n/a");
 const dateInput = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 
 function ClassBadge({ cls, classes }) {
@@ -68,15 +65,13 @@ function download(filename, text, type) {
 function PassportEntry({ entry, passport, active }) {
   const classes = passport.classes;
   const sourceById = Object.fromEntries(passport.sources.map((s) => [s.id, s]));
-  const h = entry.history.summary;
-  const scenarioLabel = (key) => entry.history.scenarioLabels.find((l) => l.key === key)?.label || key;
   return (
     <article className={`pp-entry ${active ? "active" : ""}`} aria-hidden={!active}>
       <header className="pp-entry-head">
         <div>
           <span className={`pp-role pp-role-${entry.role}`}>{entry.role === "current" ? "Your current rotation (reference)" : "Suggested rotation"}</span>
           <h2>{entry.crops.map((c) => c.split(" (")[0]).join(" → ")}</h2>
-          <p>{entry.label} · repeats after the last crop</p>
+          <p>{entry.label} · repeats after the last crop</p><ScoreSummary row={entry}/>
         </div>
         <div className="pp-score"><strong>{entry.total.toFixed(0)}</strong><span>/ 100</span></div>
       </header>
@@ -107,10 +102,8 @@ function PassportEntry({ entry, passport, active }) {
 
       <section className="pp-section">
         <h3><span>{entry.role === "recommended" ? 3 : 2}</span> Historical conditions considered</h3>
-        <p className="pp-lead">{passport.climate.startYear}–{passport.climate.endYear}: about {Math.round(passport.climate.annualRainMm)} mm rain a year{passport.climate.aridity ? `, ${passport.climate.aridity.toLowerCase()} climate` : ""}, coldest month averaging {passport.climate.coldestMonthC.toFixed(0)} °C. Each crop season of this rotation was replayed against every past year of NASA POWER weather.</p>
-        <div className="pp-stats"><div><span>Seasons replayed</span><strong>{h.seasonsAnalysed}</strong></div><div><span>Favourable</span><strong>{pct(h.favourableShare)}</strong></div><div><span>Unfavourable</span><strong>{pct(h.unfavourableShare)}</strong></div><div><span>Widespread bad years</span><strong>{h.badYears.length}{h.badYears.length ? <small> ({h.badYears.slice(0, 6).join(", ")}{h.badYears.length > 6 ? "…" : ""})</small> : ""}</strong></div></div>
-        {h.worstCrop && <p className="pp-lead">Weakest crop in this rotation: <strong>{h.worstCrop.name}</strong>, unfavourable in {pct(h.worstCrop.unfavourableShare)} of past seasons.</p>}
-        <div className="vi-table-scroll"><table><thead><tr><th>Scenario applied to all </th><th>Not favourable</th><th>Average match</th><th>Bad years</th></tr></thead><tbody>{entry.history.scenarios.map((c) => <tr key={c.key}><td>{scenarioLabel(c.key)}</td><td>{pct(c.notFavourableShare)}</td><td>{Math.round(c.meanFit * 100)}%</td><td>{c.badYears}</td></tr>)}</tbody></table></div>
+        <p className="pp-lead">{passport.climate.startYear}–{passport.climate.endYear} · about {Math.round(passport.climate.annualRainMm)} mm average annual rainfall.</p>
+        <ResiliencePanel row={entry}/>
       </section>
 
       <section className="pp-section">
@@ -143,9 +136,14 @@ function PassportEntry({ entry, passport, active }) {
 }
 
 export default function PassportIntelligence() {
-  const [fields, setFields] = useState([]);
-  const [selectedFieldId, setSelectedFieldId] = useState("");
-  const [saved, setSaved] = useState(null);
+  return <FieldWorkspace component={FieldPanel}/>;
+}
+
+function FieldPanel({fields,selectedFieldId,selectField,field}) {
+  const [run] = useState(()=>readRun(field,selectedFieldId));
+  const saved=run?.inputs;
+  const request=useRef(null);
+  useEffect(()=>()=>request.current?.abort(),[]);
   const [includeVegetation, setIncludeVegetation] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -154,33 +152,12 @@ export default function PassportIntelligence() {
   const [selected, setSelected] = useState(0);
   const skipVegetation = useRef(null);
 
-  useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(FIELDS_KEY) || "[]");
-      const selectedField = JSON.parse(localStorage.getItem(SELECTED_FIELD_KEY) || "null");
-      const safe = Array.isArray(stored) ? stored.filter((f) => ["Polygon", "MultiPolygon"].includes(f?.geometry?.type)) : [];
-      if (selectedField?.geometry && !safe.some((f) => String(f.id) === String(selectedField.id))) safe.unshift(selectedField);
-      setFields(safe);
-      setSelectedFieldId(selectedField?.geometry ? fieldKey(selectedField) : safe.length ? fieldKey(safe[0], 0) : "");
-      setSaved(JSON.parse(localStorage.getItem(INPUTS_KEY) || "null"));
-    } catch {
-      setError("Saved field boundaries could not be read. Return to the Global Farm Map and save the field again.");
-    }
-  }, []);
-
   const selectedIndex = fields.findIndex((f, i) => fieldKey(f, i) === selectedFieldId);
   const selectedField = selectedIndex >= 0 ? fields[selectedIndex] : null;
   const selectedName = selectedField ? fieldName(selectedField, selectedIndex) : "Selected field";
   const selectedArea = useMemo(() => (selectedField ? areaLabel(selectedField) : "—"), [selectedField]);
   const inputsMatch = saved && saved.fieldId === selectedFieldId && Array.isArray(saved.existing) && saved.existing.length >= 2;
 
-  function selectField(id) {
-    const feature = fields.find((item, index) => fieldKey(item, index) === id);
-    setSelectedFieldId(id);
-    setPassport(null);
-    setError("");
-    if (feature) { try { localStorage.setItem(SELECTED_FIELD_KEY, JSON.stringify(feature)); } catch {} }
-  }
 
   const setSource = (key, status, note = "") => setSources((current) => ({ ...current, [key]: { status, note } }));
 
@@ -199,52 +176,39 @@ export default function PassportIntelligence() {
     setLoading(true);
     setError("");
     setPassport(null);
-    setSources({ climate: { status: "loading" }, water: { status: "loading" }, soil: { status: "loading" }, vegetation: { status: includeVegetation ? "loading" : "skipped" } });
-
-    const lat = centre.latitude.toFixed(4);
-    const lon = centre.longitude.toFixed(4);
-    let test = null;
-    try { test = JSON.parse(localStorage.getItem(TEST_KEY_PREFIX + selectedFieldId) || "null"); } catch {}
-
-    const track = (key, promise) => promise.then((value) => { setSource(key, "done"); return value; }, (reason) => { setSource(key, "failed", reason?.message || "Unavailable"); return null; });
-    const end = new Date();
-    const start = new Date();
-    start.setMonth(start.getMonth() - 12);
-    start.setDate(start.getDate() + 1);
-
-    const climatePromise = track("climate", getJson(`/api/climate-history?lat=${lat}&lon=${lon}`));
-    const waterPromise = track("water", getJson(`/api/water-stress?lat=${lat}&lon=${lon}&months=12`));
-    const soilPromise = track("soil", getJson("/api/soil-health", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ field: selectedField }) }));
-    let vegetationPromise = Promise.resolve({ skipped: true });
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current=controller;
+    const {signal}=controller;
+    setSources({climate:{status:"done"},soil:{status:!saved.useSoil?"skipped":run.soil?.layers || run.soil?.test || run.soil?.soilMoisture?.available?"done":"failed"},
+      water:{status:"loading"},vegetation:{status:includeVegetation?"loading":"skipped"}});
+    const water=getJson("/api/water-stress?lat="+centre.latitude+"&lon="+centre.longitude+"&months=12",{signal})
+      .then(value=>{setSource("water","done");return value;},error=>{setSource("water","failed",error.message);return null;});
+    let satellite={skipped:true};
     if (includeVegetation) {
-      const skip = new Promise((resolve) => { skipVegetation.current = () => { setSource("vegetation", "skipped", "You continued without it."); resolve({ skipped: true }); }; });
-      const request = getJson("/api/vegetation", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ field: selectedField, startDate: dateInput(start), endDate: dateInput(end), cloudLimit: 70 }) })
-        .then((result) => { setSource("vegetation", "done"); return { result }; }, (reason) => { setSource("vegetation", "failed", reason?.message || "Unavailable"); return { error: reason?.message || "Unavailable" }; });
-      vegetationPromise = Promise.race([request, skip]);
+      const cancel=new AbortController();
+      signal.addEventListener("abort",()=>cancel.abort(),{once:true});
+      const end=new Date();
+      const start=new Date(end.getFullYear(),end.getMonth()-11,1);
+      const skip=new Promise(resolve=>{skipVegetation.current=()=>{
+        setSource("vegetation","skipped");resolve({skipped:true});cancel.abort();
+      };});
+      const fetchVeg=getJson("/api/vegetation",{signal:cancel.signal,method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({field,startDate:dateInput(start),endDate:dateInput(end),cloudLimit:70})})
+        .then(result=>{if(!cancel.signal.aborted) setSource("vegetation","done");return {result};},
+          error=>{if(!cancel.signal.aborted) setSource("vegetation","failed",error.message);return {error:error.message};});
+      satellite=Promise.race([skip,fetchVeg]);
     }
-
     try {
-      const [climateHistory, waterStress, soilResult, vegetation] = await Promise.all([climatePromise, waterPromise, soilPromise, vegetationPromise]);
-      if (!climateHistory) throw new Error("NASA POWER climate history could not be loaded, so no passport can be produced. Please try again.");
-      const result = buildPassport({
-        field: { name: selectedName, areaHa: areaHectares(selectedField), centre },
-        inputs: {
-          seasonsPerYear: saved.seasonsPerYear === 2 ? 2 : 1,
-          irrigation: saved.irrigation,
-          existing: saved.existing,
-          priorities: saved.priorities,
-          marketCrops: saved.marketCrops || [],
-          equipment: Array.isArray(saved.equipment) ? saved.equipment : null,
-        },
-        data: {
-          climateHistory,
-          waterStress,
-          soil: { layers: soilResult?.layers || null, sample: soilResult?.sample || null, soilGrids: soilResult?.soilGrids || null, soilMoisture: soilResult?.soilMoisture || null, test },
-          vegetation,
-        },
+      const [waterStress,vegetation]=await Promise.all([water,satellite]);
+      if (signal.aborted) return;
+      const result=buildPassport({
+        field:{name:selectedName,areaHa:areaHectares(field),centre,boundaryRevision:hashString(JSON.stringify(field.geometry))},
+        inputs:saved,
+        data:{climateHistory:run.history,results:run.results,soil:run.soil,waterStress,vegetation}
       });
       setPassport(result);
-      setSelected(result.entries.length > 1 ? 1 : 0);
+      setSelected(0);
     } catch (buildError) {
       setError(buildError.message || "Unable to build the passport.");
     } finally {
@@ -256,7 +220,7 @@ export default function PassportIntelligence() {
   const sourceRows = [
     ["climate", "NASA POWER climate history"],
     ["water", "NASA POWER water-stress analysis"],
-    ["soil", "Soil profile + NASA SMAP water history"],
+    ["soil", "Saved soil and water context"],
     ["vegetation", "Sentinel-2 vegetation of your field (can take up to 2 minutes)"],
   ];
 
@@ -299,13 +263,13 @@ export default function PassportIntelligence() {
                 <div className="pp-input-summary">
                   <strong>{selectedName}</strong> <small>{selectedArea}</small>
                   {inputsMatch ? (
-                    <p>Farm details from the Rotation page: current rotation <strong>{saved.existing.map((id) => (CROP_NAME[id] || id).split(" (")[0]).join(" → ")}</strong>, {saved.seasonsPerYear === 2 ? "two crops per year" : "one crop per year"}, {saved.irrigation === "rainfed" ? "rainfed" : saved.irrigation === "limited" ? "limited irrigation" : "reliable irrigation"}, {saved.marketCrops?.length ? `${saved.marketCrops.length} crops you can sell` : "no market list"}. <Link href="/explore/rotation">Edit on the Rotation page</Link></p>
+                    <p>Comparison saved {new Date(run.savedAt).toLocaleString()} · soil {saved.useSoil?"enabled":"disabled"} · current rotation <strong>{saved.existing.map((id) => (CROP_NAME[id] || id).split(" (")[0]).join(" → ")}</strong>, {saved.seasonsPerYear === 2 ? "two crops per year" : "one crop per year"}, {saved.irrigation === "rainfed" ? "rainfed" : saved.irrigation === "limited" ? "limited irrigation" : "reliable irrigation"}, {saved.marketCrops?.length ? `${saved.marketCrops.length} crops you can sell` : "no market list"}. <Link href="/explore/rotation">Edit on the Rotation page</Link></p>
                   ) : (
                     <p className="pp-warning">No saved farm details for this field yet. <Link href="/explore/rotation">Run the Rotation engine first</Link>; the passport reuses what you enter there.</p>
                   )}
                 </div>
               </div>
-              <label className="vi-check-row"><input type="checkbox" checked={includeVegetation} onChange={(event) => setIncludeVegetation(event.target.checked)}/><span>Include Sentinel-2 satellite vegetation of my field<small>Adds observed greenness to the evidence but can take up to two minutes. Leave unticked for a faster passport.</small></span></label>
+              <label className="vi-check-row"><input type="checkbox" checked={includeVegetation} disabled={loading} onChange={(event) => {setIncludeVegetation(event.target.checked);setPassport(null);setSources({});}}/><span>Include Sentinel-2 satellite vegetation of my field<small>Adds observed greenness to the evidence but can take up to two minutes. Leave unticked for a faster passport.</small></span></label>
               <div className="pp-actions">
                 <button type="button" className="vi-run-button" onClick={generate} disabled={loading || !selectedField || !inputsMatch}><Icon name={loading ? "refresh" : "shield"} size={17}/>{loading ? "Gathering evidence…" : "Generate evidence passport"}</button>
                 {loading && includeVegetation && sources.vegetation?.status === "loading" && <button type="button" className="sh-link-button" onClick={() => skipVegetation.current?.()}>Continue without satellite vegetation</button>}
@@ -332,7 +296,7 @@ export default function PassportIntelligence() {
                 </section>
 
                 <section className="vi-white-panel pp-section-card">
-                  <div className="vi-panel-title"><div><span className="vi-overline">HOW TO READ THIS PASSPORT</span><h2>Four kinds of evidence, kept apart</h2></div></div>
+                  <div className="vi-panel-title"><div><span className="vi-overline">HOW TO READ THIS PASSPORT</span><h2>Five kinds of evidence, kept apart</h2></div></div>
                   <div className="pp-legend">{CLASS_ORDER.map((key) => <div key={key}><ClassBadge cls={key} classes={passport.classes}/><p>{passport.classes[key].detail}</p></div>)}</div>
                 </section>
 

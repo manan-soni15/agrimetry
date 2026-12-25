@@ -244,3 +244,17 @@
     display: none;
   }
 }
+.field-workspace { min-width: 0; }
+.field-workspace .vi-workspace > *, .field-workspace .vi-results-area > * { min-width: 0; max-width: 100%; }
+.field-workspace .vi-header-actions { flex-wrap: wrap; justify-content: flex-end; }
+@media (max-width: 700px) {
+  .agrimetry-explorer-shell :is(.vi-page .vi-header, .agm-header, .ls-topbar) { padding-left: 64px; }
+  .agrimetry-explorer-shell .vi-page .vi-header-actions { display: none; }
+  .field-workspace .vi-workspace { grid-template-columns: minmax(0,1fr); }
+  .field-workspace .vi-result-heading, .field-workspace .vi-panel-title { flex-wrap: wrap; }
+  .field-workspace .vi-page :is(.vi-header-title, .vi-brand-wrap, .vi-white-panel, .vi-story-panel, .pp-report, .pp-entry, .pp-section) { min-width: 0; overflow-wrap: anywhere; }
+  .field-workspace .vi-intro { grid-template-columns: minmax(0,1fr); }
+  .field-workspace .vi-table-scroll { max-width: 100%; overflow-x: auto; }
+}
+
+.vi-window-settings { display: flex; flex-direction: column; gap: 16px; padding: 0; margin: 0; min-width: 0; border: 0; }

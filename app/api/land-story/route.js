@@ -152,6 +152,7 @@ function validateStory(story, evidenceIds) {
     ...chapter,
     evidenceIds: (chapter.evidenceIds || []).filter((id) => allowed.has(id)),
   }));
+  if (story.chapters.some(chapter=>!chapter.evidenceIds.length)) throw new Error("A chapter has no supporting evidence. Please retry the story.");
   story.nextChecks = (story.nextChecks || []).slice(0, 6);
   story.limitations = (story.limitations || []).slice(0, 6);
   return story;
@@ -238,9 +239,9 @@ export async function POST(request) {
     return NextResponse.json({ error: "Send a valid JSON request." }, { status: 400 });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    return NextResponse.json({ error: " is not configured. Add GEMINI_API_KEY to .env.local and restart the server." }, { status: 503 });
+    return NextResponse.json({ error: "The storyteller is unavailable. Configure GEMINI_API_KEY on the server and restart it." }, { status: 503 });
   }
 
   let geometry;
@@ -344,7 +345,7 @@ export async function POST(request) {
     },
   ];
 
-  const evidenceIds = evidence.map((item) => item.id);
+  const evidenceIds = evidence.filter(item => item.status==="available" && item.data).map(item=>item.id);
   const fieldName = String(body?.field?.name || "Selected field").slice(0, 80);
   const periodStart = String(body?.period?.start || "unknown");
   const periodEnd = String(body?.period?.end || "unknown");

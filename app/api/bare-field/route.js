@@ -61,10 +61,10 @@ export async function POST(request) {
   try {
     const centre = centreOf(geometry);
     // POWER window is capped at 12 months; older NDVI months simply get no rain rating.
-    const waterMonths = Math.min(12, monthsToNow(startDate));
+    const waterMonths = Math.max(3, Math.min(12, monthsToNow(startDate)));
     // Rainfall is optional context. If POWER is slow or unavailable, the bare-field
     // result is still returned, just without rainfall-based erosion ratings.
-    const rainPromise = waterMonths >= 3 && waterMonths <= 12
+    const rainPromise = monthsToNow(endDate) <= 12
       ? analyzeWaterStress({ ...centre, months: waterMonths }).catch((rainError) => {
           console.warn("Bare-field rainfall context unavailable:", rainError?.message);
           return null;
@@ -76,7 +76,7 @@ export async function POST(request) {
       rainPromise,
     ]);
 
-    const rainMonthly = (water?.monthly || []).map((m) => ({ month: m.month, rainMm: m.rainMm, rainRatio: m.rainRatio, partial: m.partial }));
+    const rainMonthly = (water?.monthly || []).filter(m=>m.month>=startDate.slice(0,7) && m.month<=endDate.slice(0,7) && Number.isFinite(m.rainMm)).map((m) => ({ month: m.month, rainMm: m.rainMm, rainRatio: m.rainRatio, partial: m.partial }));
     const detection = detectBareFieldPeriods(vegetation.monthly, rainMonthly);
 
     return NextResponse.json({
@@ -87,7 +87,7 @@ export async function POST(request) {
         available: rainMonthly.length > 0,
         source: water ? "NASA POWER (MERRA-2 based) PRECTOTCORR" : null,
         baselineYears: water?.baseline?.yearsUsed ?? null,
-        note: water ? null : "Rainfall context could not be loaded for this period, so erosion exposure is not rated.",
+        note: rainMonthly.length ? null : "Rainfall context could not be loaded for this period, so erosion exposure is not rated.",
       },
       ndviSource: { name: vegetation.source.name, attribution: vegetation.source.attribution, validMonths: vegetation.summary.validMonths, totalMonths: vegetation.summary.totalMonths },
       caveats: [

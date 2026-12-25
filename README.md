@@ -2,7 +2,7 @@
 
 **Understand your land. Grow with intelligence.**
 
-Agrimetry is a global agricultural decision-support prototype. A farmer draws their real field boundary, reads what satellites and NASA climate data say about that field, and compares crop rotations with every score explained and every source labelled. It is being developed for the **NASA Space Apps Challenge 2026** crop-rotation challenge.
+Agrimetry is a global agricultural decision-support prototype. A farmer draws their real field boundary, reads what satellites and NASA climate data say about that field, and compares crop rotations with every score explained and every source labelled. It is being developed for the crop-rotation challenge.
 
 It combines NASA resources (NASA POWER climate, NASA SMAP soil-moisture history and NASA GIBS imagery) with openly accessible non-NASA data (Sentinel-2, ISRIC SoilGrids, Fields of the World, OpenStreetMap). SoilGrids and NASA SMAP are independent sources: mapped soil chemistry and texture are never fabricated from satellite moisture data. It is built to support farmer decisions. It does **not** replace local agronomic advice or field measurements.
 

@@ -1,17 +1,16 @@
 "use client";
+import FieldWorkspace from "../FieldWorkspace";
+import { fieldKey, readRun } from "@/lib/rotation/snapshot";
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { area as calculateArea } from "@turf/area";
 import { CROPS } from "@/lib/rotation/crops";
-import { buildClimate, evaluateRotation, FULL_WATER_COVERAGE, makeContext } from "@/lib/rotation/engine";
-import { applyScenario, buildSeries, climateTrends, RATINGS, replayRotation, SCENARIO_PRESETS, scenarioMatrix } from "@/lib/replay/analysis";
+import { buildClimate, evaluateRotation, FULL_WATER_COVERAGE, makeContext, parseSlots } from "@/lib/rotation/engine";
+import { applyScenario, climateTrends, RATINGS, replayRotation } from "@/lib/replay/analysis";
 
-const FIELDS_KEY = "agrimetry:global-farm-map:v1";
-const SELECTED_FIELD_KEY = "agrimetry:vegetation:selected-field:v1";
-const LAST_ROTATION_KEY = "agrimetry:rotation:last:v1";
 const RATING_COLORS = ["#c2412f", "#e0b43a", "#4a7046"];
-const MAX_ROTATIONS = 3;
+import { createComparison } from "@/lib/replay/resilience";
 
 function Icon({ name, size = 18 }) {
   const paths = {
@@ -26,7 +25,6 @@ function Icon({ name, size = 18 }) {
 }
 
 const fieldName = (feature, index = 0) => feature?.properties?.fieldName || feature?.properties?.name || `Field ${index + 1}`;
-const fieldKey = (feature, index = 0) => String(feature?.id || feature?.properties?.fieldName || `field-${index}`);
 function areaLabel(feature) {
   try {
     const m2 = calculateArea(feature);
@@ -74,19 +72,19 @@ function TrendChart({ years, valueKey, slope, unit, color, label }) {
   const min = Math.min(...values);
   const max = Math.max(...values);
   const pad = (max - min) * 0.1 || 1;
-  const x = (i) => left + (i / (years.length - 1)) * (width - left - right);
-  const y = (v) => top + (1 - (v - (min - pad)) / (max - min + 2 * pad)) * (height - top - bottom);
-  const n = years.length;
-  const mx = (n - 1) / 2;
-  const my = values.reduce((a, b) => a + b, 0) / n;
-  const b = values.reduce((s, v, i) => s + (i - mx) * (v - my), 0) / values.reduce((s, _, i) => s + (i - mx) ** 2, 0);
-  const trend = [my + b * (0 - mx), my + b * (n - 1 - mx)];
+  const n=years.length;
+  const first=years[0].year, last=years[n-1].year;
+  const x=i=>left+(years[i].year-first)/(last-first)*(width-left-right);
+  const y=v=>top+(1-(v-(min-pad))/(max-min+2*pad))*(height-top-bottom);
+  const mx=years.reduce((sum,row)=>sum+row.year,0)/n;
+  const my=values.reduce((a,b)=>a+b,0)/n;
+  const trend=[first,last].map(year=>my+(slope ?? 0)*(year-mx)/10);
   return (
     <div className="rp-trend">
       <strong>{label}</strong>
       <svg className="vi-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${label} by year`}>
         <polyline points={values.map((v, i) => `${x(i)},${y(v)}`).join(" ")} fill="none" stroke={color} strokeWidth="2"/>
-        <line x1={x(0)} y1={y(trend[0])} x2={x(n - 1)} y2={y(trend[1])} stroke="#2f4d33" strokeDasharray="5 4" strokeWidth="1.5"/>
+        {Number.isFinite(slope) && <line x1={x(0)} y1={y(trend[0])} x2={x(n - 1)} y2={y(trend[1])} stroke="#2f4d33" strokeDasharray="5 4" strokeWidth="1.5"/>}
         {values.map((v, i) => <circle key={years[i].year} cx={x(i)} cy={y(v)} r="2.6" fill={color}><title>{years[i].year}: {v.toFixed(1)} {unit}</title></circle>)}
         <text x={left} y={height - 6} fill="#858c7c" fontSize="9">{years[0].year}</text>
         <text x={width - right} y={height - 6} textAnchor="end" fill="#858c7c" fontSize="9">{years[n - 1].year}</text>
@@ -99,84 +97,76 @@ function TrendChart({ years, valueKey, slope, unit, color, label }) {
 }
 
 export default function ReplayIntelligence() {
-  const [fields, setFields] = useState([]);
-  const [selectedFieldId, setSelectedFieldId] = useState("");
-  const [seasonsPerYear, setSeasonsPerYear] = useState(1);
-  const [irrigation, setIrrigation] = useState("rainfed");
-  const [rotations, setRotations] = useState([emptyRotation("Rotation A"), emptyRotation("Rotation B"), emptyRotation("Rotation C")]);
-  const [scenario, setScenario] = useState({ rainPct: 0, tempDelta: 0 });
+  return <FieldWorkspace component={FieldPanel}/>;
+}
+
+function FieldPanel({fields,selectedFieldId,selectField,field}) {
+  const [run]=useState(()=>readRun(field,selectedFieldId));
+  const [seasonsPerYear, setSeasonsPerYear] = useState(run?.inputs.seasonsPerYear ?? 1);
+  const [irrigation, setIrrigation] = useState(run?.inputs.irrigation ?? "rainfed");
+  const [rotations, setRotations] = useState(() => {
+    const plans = run ? [run.results.existing,...run.results.alternatives].map(r=>({
+      label:r.label,slots:Array.from({length:4},(_,i)=>r.cropIds[i] || "")
+    })) : [];
+    while (plans.length<3) plans.push(emptyRotation("Rotation "+"ABC"[plans.length]));
+    return plans;
+  });
+  const [scenario, setScenario] = useState({ rainPct: 0, tempDelta: 0, delayDays:0, irrigationFactor:1 });
+  const request=useRef(null);
+  useEffect(()=>()=>request.current?.abort(),[]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [base, setBase] = useState(null);
   const [tab, setTab] = useState(0);
   const [cell, setCell] = useState(null); // { cropIndex, year }
-  const [loadedFromRotation, setLoadedFromRotation] = useState(false);
+  const loadedFromRotation = Boolean(run);
   const cache = useRef(new Map());
-
-  useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(FIELDS_KEY) || "[]");
-      const selectedField = JSON.parse(localStorage.getItem(SELECTED_FIELD_KEY) || "null");
-      const safe = Array.isArray(stored) ? stored.filter((f) => ["Polygon", "MultiPolygon"].includes(f?.geometry?.type)) : [];
-      if (selectedField?.geometry && !safe.some((f) => String(f.id) === String(selectedField.id))) safe.unshift(selectedField);
-      setFields(safe);
-      const id = selectedField?.geometry ? fieldKey(selectedField) : safe.length ? fieldKey(safe[0], 0) : "";
-      setSelectedFieldId(id);
-      const last = JSON.parse(localStorage.getItem(LAST_ROTATION_KEY) || "null");
-      if (last?.strategies?.length && last.fieldId === id) {
-        setSeasonsPerYear(last.seasonsPerYear === 2 ? 2 : 1);
-        if (["rainfed", "limited", "good"].includes(last.irrigation)) setIrrigation(last.irrigation);
-        setRotations(last.strategies.slice(0, MAX_ROTATIONS).map((item) => ({ label: item.label, slots: [...item.cropIds, "", "", "", ""].slice(0, 4) })).concat(Array.from({ length: Math.max(0, MAX_ROTATIONS - last.strategies.length) }, (_, i) => emptyRotation(`Rotation ${String.fromCharCode(65 + last.strategies.length + i)}`))));
-        setLoadedFromRotation(true);
-      }
-    } catch {
-      setError("Saved field boundaries could not be read. Return to the Global Farm Map and save the field again.");
-    }
-  }, []);
 
   const selectedIndex = fields.findIndex((f, i) => fieldKey(f, i) === selectedFieldId);
   const selectedField = selectedIndex >= 0 ? fields[selectedIndex] : null;
   const selectedName = selectedField ? fieldName(selectedField, selectedIndex) : "Selected field";
   const selectedArea = useMemo(() => (selectedField ? areaLabel(selectedField) : "—"), [selectedField]);
 
-  function selectField(id) {
-    const feature = fields.find((item, index) => fieldKey(item, index) === id);
-    setSelectedFieldId(id);
-    setBase(null);
-    setError("");
-    setLoadedFromRotation(false);
-    if (feature) { try { localStorage.setItem(SELECTED_FIELD_KEY, JSON.stringify(feature)); } catch {} }
-  }
   const setSlot = (rotationIndex, slotIndex, value) => setRotations(rotations.map((r, i) => (i === rotationIndex ? { ...r, slots: r.slots.map((s, j) => (j === slotIndex ? value : s)) } : r)));
 
   async function runReplay(event) {
     event?.preventDefault();
     const centre = selectedField ? fieldCentre(selectedField) : null;
     if (!centre) { setError("Choose or save a farm boundary on the Global Farm Map first."); return; }
-    const chosen = rotations.map((r) => ({ label: r.label, ids: r.slots.filter(Boolean) })).filter((r) => r.ids.length >= 2);
-    if (!chosen.length) { setError("Pick at least two crops for at least one rotation. You can also run the Rotation page first and come back here."); return; }
-    if (seasonsPerYear === 2 && chosen.some((r) => r.ids.length % 2 !== 0)) { setError("With two crops per year, pick crops in pairs (warm season then cool season)."); return; }
+    let chosen;
+    try {
+      chosen=rotations.map(r=>({label:r.label,ids:parseSlots(r.slots,seasonsPerYear)})).filter(r=>r.ids.length);
+      if (!chosen.length) throw new Error("Choose at least one rotation with two to four crops.");
+    } catch (error) { setError(error.message);return; }
+    request.current=new AbortController();
     setLoading(true);
     setError("");
     setBase(null);
     try {
-      const key = `${centre.latitude.toFixed(2)},${centre.longitude.toFixed(2)}`;
-      let payload = cache.current.get(key);
+      const key = `${centre.latitude},${centre.longitude}`;
+      let payload = run?.history ?? cache.current.get(key);
       if (!payload) {
-        const response = await fetch(`/api/climate-history?lat=${centre.latitude.toFixed(4)}&lon=${centre.longitude.toFixed(4)}`);
+        const response = await fetch(`/api/climate-history?lat=${centre.latitude}&lon=${centre.longitude}`,{signal:request.current.signal});
         payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.error || `Climate history failed (HTTP ${response.status}).`);
         cache.current.set(key, payload);
       }
-      const climate = buildClimate(payload.parameter, payload.startYear, payload.endYear);
+      const climate = buildClimate(payload.parameter, payload.startYear, payload.endYear, payload.daily);
       if (!climate) throw new Error("NASA POWER returned too little history for this location.");
-      const series = buildSeries(payload.parameter, payload.startYear, payload.endYear, payload.daily);
+      const series = climate.series;
       const ctx = makeContext({ climate, seasonsPerYear, irrigation });
       const evaluated = chosen.map((r) => {
         const result = evaluateRotation(r.ids, ctx, r.label);
         return { label: r.label, crops: result.crops, schedule: result.schedule };
       });
-      setBase({ series, climate, rotations: evaluated, irrigation, startYear: payload.startYear, endYear: payload.endYear });
+      const savedRows=run && [run.results.existing,...run.results.alternatives];
+      const unchanged=run && seasonsPerYear===run.inputs.seasonsPerYear && irrigation===run.inputs.irrigation &&
+        JSON.stringify(chosen.map(r=>r.ids))===JSON.stringify(savedRows.map(r=>r.cropIds));
+      if (!unchanged) evaluated.forEach((r,i)=>{r.label="Plan "+(i+1);});
+      const lengths=evaluated.map(r=>r.schedule.length);
+      if (unchanged) lengths.push(seasonsPerYear===1?3:4);
+      setScenario({rainPct:0,tempDelta:0,delayDays:0,irrigationFactor:1});
+      setBase({ series, climate, seasonsPerYear, lengths, rotations: evaluated, irrigation, startYear: payload.startYear, endYear: payload.endYear });
       setTab(0);
       setCell(null);
     } catch (runError) {
@@ -189,11 +179,12 @@ export default function ReplayIntelligence() {
   const analysis = useMemo(() => {
     if (!base) return null;
     const scenarioSeries = applyScenario(base.series, scenario);
-    const changed = Boolean(scenario.rainPct || scenario.tempDelta);
-    const replays = base.rotations.map((r) => replayRotation(r.schedule, scenarioSeries, base.irrigation));
-    const baseline = changed ? base.rotations.map((r) => replayRotation(r.schedule, base.series, base.irrigation)) : replays;
-    const presets = SCENARIO_PRESETS.concat(changed ? [{ key: "custom", label: `Your scenario (${scenario.rainPct > 0 ? "+" : ""}${scenario.rainPct}% rain, +${scenario.tempDelta}°C)`, rainPct: scenario.rainPct, tempDelta: scenario.tempDelta }] : []);
-    return { replays, baseline, changed, presets, matrix: scenarioMatrix(base.rotations, base.series, base.irrigation, presets), trends: climateTrends(base.series) };
+    const changed=Boolean(scenario.rainPct || scenario.tempDelta || scenario.delayDays || scenario.irrigationFactor!==1);
+    const custom={key:"custom",label:"Your scenario",...scenario};
+    const comparison=createComparison(base.climate,base.seasonsPerYear,base.irrigation,base.lengths,changed?[custom]:[]);
+    const matrix=base.rotations.map(r=>({label:r.label,...comparison.assess(r.schedule)}));
+    const replays=base.rotations.map(r=>replayRotation(r.schedule, scenarioSeries, base.irrigation));
+    return {replays,changed,matrix,presets:comparison.info.presets,trends:climateTrends(base.series)};
   }, [base, scenario]);
 
   const activeReplay = analysis?.replays[tab];
@@ -218,9 +209,9 @@ export default function ReplayIntelligence() {
           <div>
             <span className="vi-kicker"><span/> HISTORICAL CLIMATE REPLAY</span>
             <h1>How would these rotations have <em>fared</em> in the past?</h1>
-            <p>Agrimetry replays each crop of a rotation against every year of real rainfall, temperature and soil wetness from 2001 onward, marks the seasons that were unfavourable, and lets you test drier or warmer futures. It shows how resilient each rotation is, not what yield it will give.</p>
+            <p>Agrimetry replays each crop of a rotation against every year of modelled rainfall, temperature and soil wetness from 2001 onward, marks the seasons that were unfavourable, and lets you test drier or warmer futures. It shows how resilient each rotation is, not what yield it will give.</p>
           </div>
-          <div className="vi-intro-note"><Icon name="clock" size={20}/><span>{CROPS.length} crops ·  years · what-if scenarios<br/><strong>Uses NASA POWER monthly data</strong></span></div>
+          <div className="vi-intro-note"><Icon name="clock" size={20}/><span>{CROPS.length} crops · what-if scenarios<br/><strong>NASA POWER climate history</strong></span></div>
         </section>
 
         {fields.length === 0 ? (
@@ -239,6 +230,7 @@ export default function ReplayIntelligence() {
               </label>
               <div className="vi-selected-summary"><span className="vi-summary-icon"><Icon name="map" size={17}/></span><div><strong>{selectedName}</strong><small>{selectedArea}</small></div></div>
 
+              <fieldset className="ro-inputs" disabled={loading} onChangeCapture={()=>{setBase(null);setError("");}}>
               <div className="vi-panel-divider"/>
               <div className="vi-panel-heading"><span className="vi-section-number">02</span><div><small>YOUR SYSTEM</small><h2>Seasons and water</h2></div></div>
               <label className="vi-field-label">Crops per year
@@ -257,7 +249,7 @@ export default function ReplayIntelligence() {
 
               <div className="vi-panel-divider"/>
               <div className="vi-panel-heading"><span className="vi-section-number">03</span><div><small>WHAT TO REPLAY</small><h2>Rotations to compare</h2></div></div>
-              {loadedFromRotation ? <p className="sh-form-help">Loaded from your last comparison on the Rotation page. You can edit the crops.</p> : <p className="sh-form-help">Pick 2–4 crops per rotation, or run the <Link href="/explore/rotation">Rotation engine</Link> first and they will appear here.</p>}
+              {loadedFromRotation ? <p className="sh-form-help">Using the climate record saved on {new Date(run.savedAt).toLocaleDateString()}. Edits here affect this replay only.</p> : <p className="sh-form-help">Pick 2–4 crops per rotation, or run the <Link href="/explore/rotation">Rotation engine</Link> first and they will appear here.</p>}
               {rotations.map((rotation, rotationIndex) => (
                 <div className="ro-slots" key={rotationIndex} style={{ marginBottom: 10 }}>
                   <strong style={{ fontSize: 11 }}>{rotation.label}</strong>
@@ -272,6 +264,7 @@ export default function ReplayIntelligence() {
                 </div>
               ))}
 
+              </fieldset>
               <button type="button" className="vi-run-button" onClick={runReplay} disabled={loading || !selectedField}><Icon name={loading ? "refresh" : "clock"} size={17}/>{loading ? "Replaying history…" : "Replay history"}</button>
               {error && <div className="vi-error" role="alert"><Icon name="info" size={17}/><span>{error}</span></div>}
 
@@ -282,8 +275,10 @@ export default function ReplayIntelligence() {
                   <div className="rp-sliders">
                     <label className="ro-slider-row"><div><span>Rainfall change</span><strong>{scenario.rainPct > 0 ? "+" : ""}{scenario.rainPct}%</strong></div><input type="range" min="-50" max="30" step="5" value={scenario.rainPct} onChange={(event) => setScenario({ ...scenario, rainPct: Number(event.target.value) })}/></label>
                     <label className="ro-slider-row"><div><span>Warmer by</span><strong>+{scenario.tempDelta.toFixed(1)}°C</strong></div><input type="range" min="0" max="4" step="0.5" value={scenario.tempDelta} onChange={(event) => setScenario({ ...scenario, tempDelta: Number(event.target.value) })}/></label>
+                    <label className="ro-slider-row"><div><span>Delayed rains</span><strong>{scenario.delayDays} days</strong></div><input type="range" min="0" max="28" step="7" value={scenario.delayDays} onChange={e=>setScenario({...scenario,delayDays:Number(e.target.value)})}/></label>
+                    {irrigation!=="rainfed" && <label className="ro-slider-row"><div><span>Irrigation available</span><strong>{Math.round(scenario.irrigationFactor*100)}%</strong></div><input type="range" min="0" max="100" step="10" value={Math.round(scenario.irrigationFactor*100)} onChange={e=>setScenario({...scenario,irrigationFactor:Number(e.target.value)/100})}/></label>}
                   </div>
-                  <p className="rp-scenario-note">The change is applied to every month of all years. It does not model changed rainfall patterns, extremes or crop adaptation.</p>
+                  <p className="rp-scenario-note">Delayed rains remove early rain from the first month of the wettest quarter. Your scenario updates the replay. Saved rankings stay fixed.</p>
                 </>
               )}
               <div className="vi-source-note"><Icon name="info" size={15}/><p>Seasons are rated from monthly climate and approximate crop values. A rating says how favourable the weather was, not what yield you would have had.</p></div>
@@ -296,19 +291,19 @@ export default function ReplayIntelligence() {
                 !loading && <div className="vi-wait-panel"><span className="vi-wait-mark"><Icon name="clock" size={22}/></span><div><strong>Your climate replay will appear here.</strong><p>Choose rotations and replay history. You will see which past seasons were favourable or not for every crop, then can try drier or warmer scenarios.</p></div></div>
               ) : (
                 <>
-                  <div className="vi-result-heading"><div><span className="vi-overline">05 / REPLAY RESULTS</span><h2>{selectedName}</h2><p>{base.startYear}–{base.endYear} · {irrigation === "rainfed" ? "rainfed" : irrigation === "limited" ? "limited irrigation" : "reliable irrigation"}{analysis.changed ? ` · scenario: ${scenario.rainPct > 0 ? "+" : ""}${scenario.rainPct}% rain, +${scenario.tempDelta}°C` : ""}</p></div><span className="vi-live-badge"><i/> REPLAY READY</span></div>
+                  <div className="vi-result-heading"><div><span className="vi-overline">05 / REPLAY RESULTS</span><h2>{selectedName}</h2><p>{base.startYear}–{base.endYear} · {irrigation === "rainfed" ? "rainfed" : irrigation === "limited" ? "limited irrigation" : "reliable irrigation"}{analysis.changed ? ` · scenario: ${scenario.rainPct > 0 ? "+" : ""}${scenario.rainPct}% rain, +${scenario.tempDelta}°C, ${scenario.delayDays} days late, ${Math.round(100*scenario.irrigationFactor)}% irrigation` : ""}</p></div><span className="vi-live-badge"><i/> REPLAY READY</span></div>
 
                   <section className="vi-white-panel">
-                    <div className="vi-panel-title"><div><span className="vi-overline">06 / HOW RESILIENT IS EACH ROTATION</span><h2>Past seasons, side by side</h2><p>Every crop season in every year was rated Favourable, Marginal or Unfavourable{analysis.changed ? ". Brackets show how your scenario changes the history" : ""}.</p></div></div>
-                    <div className="vi-table-scroll"><table><thead><tr><th>Rotation</th><th>Crops</th><th>Seasons rated</th><th>Favourable</th><th>Unfavourable</th><th>Bad years</th><th>Weakest crop</th></tr></thead><tbody>
-                      {base.rotations.map((rotation, i) => {
-                        const s = analysis.replays[i].summary;
-                        const b = analysis.baseline[i].summary;
-                        const d = (now, was) => (analysis.changed ? ` (was ${pct(was)})` : "");
-                        return <tr key={rotation.label}><td><strong>{rotation.label}</strong></td><td>{rotation.crops.map(shortName).join(" → ")}</td><td>{s.seasonsAnalysed}</td><td>{pct(s.favourableShare)}{d(s.favourableShare, b.favourableShare)}</td><td>{pct(s.unfavourableShare)}{d(s.unfavourableShare, b.unfavourableShare)}</td><td>{s.badYears.length}{analysis.changed ? ` (was ${b.badYears.length})` : ""}</td><td>{s.worstCrop ? `${shortName(s.worstCrop.name)} (${pct(s.worstCrop.unfavourableShare)} unfavourable)` : "none"}</td></tr>;
+                    <div className="vi-panel-title"><div><span className="vi-overline">06 / HOW RESILIENT IS EACH ROTATION</span><h2>Past seasons, side by side</h2><p>Overlapping windows repeat the complete cycles. {analysis.changed ? "Counts reflect your scenario." : "Counts reflect historical weather."} Resilience always uses the standard scenarios.</p></div></div>
+                    <div className="vi-table-scroll"><table><thead><tr><th>Rotation</th><th>Crops</th><th>Resilience</th><th>Favourable</th><th>Marginal</th><th>Unfavourable</th><th>Windows with difficulty</th><th>Consecutive difficult years</th></tr></thead><tbody>
+                      {analysis.matrix.map((row,i)=>{
+                        const s=analysis.changed?row.cells.at(-1):row.cells[0];
+                        return <tr key={row.label}><td>{row.label}</td><td>{base.rotations[i].crops.map(shortName).join(" → ")}</td>
+                          {!s ? <td colSpan={6}>{row.reason}</td> : <><td>{row.score.toFixed(1)}</td><td>{s.good}</td><td>{s.marginal}</td><td>{s.bad}</td><td>{s.affected} / {s.windows}</td><td>{s.consecutive} / {s.windows} windows</td></>}
+                        </tr>;
                       })}
                     </tbody></table></div>
-                    <small className="vi-method-note">A bad year is one where at least half of the rotation&apos;s crops had an unfavourable season. Crops are replayed independently of their position in the cycle.</small>
+                    <small className="vi-method-note">A year is difficult if any slot scores below 50%. The timeline below shows each slot independently in every possible sowing year. The comparison above uses only shared, complete windows of {analysis.matrix[0].horizon} years.</small>
                   </section>
 
                   <section className="vi-white-panel">
@@ -317,24 +312,24 @@ export default function ReplayIntelligence() {
                     <div className="rp-grid-wrap"><div className="rp-grid" style={{ "--years": years.length }}>
                       <div className="rp-row"><span/>{years.map((year) => <span className="rp-year" key={year}>{String(year).slice(2)}</span>)}</div>
                       {activeReplay.crops.map((crop, cropIndex) => (
-                        <div className="rp-row" key={crop.cropId + crop.sowMonth}>
-                          <span className="rp-row-label">{shortName(crop.name)}</span>
+                        <div className="rp-row" key={cropIndex}>
+                          <span className="rp-row-label">{cropIndex+1}. {shortName(crop.name)}</span>
                           {years.map((year) => {
                             const season = crop.seasons.find((s) => s.year === year);
-                            if (!season) return <span className="rp-cell empty" key={year} title="Season runs beyond the data"/>;
+                            if (!season) return <span className="rp-cell empty" key={year} title="Incomplete weather record"/>;
                             const selected = cell?.cropIndex === cropIndex && cell?.year === year;
                             return <button type="button" key={year} className={`rp-cell ${selected ? "selected" : ""}`} style={{ background: RATING_COLORS[season.rating] }} title={`${year}: ${season.rating_label}`} aria-label={`${shortName(crop.name)} ${year}: ${season.rating_label}`} onClick={() => setCell({ cropIndex, year })}/>;
                           })}
                         </div>
                       ))}
                     </div></div>
-                    <div className="rp-legend">{RATINGS.map((label, i) => <span key={label}><b className="ws-dot" style={{ background: RATING_COLORS[i] }}/> {label}</span>)}<span><b className="ws-dot" style={{ background: "#eee7d6" }}/> Season runs past the data</span></div>
+                    <div className="rp-legend">{RATINGS.map((label, i) => <span key={label}><b className="ws-dot" style={{ background: RATING_COLORS[i] }}/> {label}</span>)}<span><b className="ws-dot" style={{ background: "#eee7d6" }}/> Incomplete weather record</span></div>
 
                     {activeCell ? (
                       <div className="rp-detail">
                         <h3>{shortName(activeCrop.name)}, {activeCell.label}: {activeCell.rating_label} ({Math.round(activeCell.fit * 100)}% match)</h3>
                         Usable water {Math.round(activeCell.supplyMm)} mm against a typical need of about {Math.round(activeCell.needMm)} mm ({pct(activeCell.coverage)}). Average temperature {activeCell.tempMean.toFixed(1)}°C. {activeCell.causes.length ? `What went wrong: ${activeCell.causes.join("; ")}.` : "No limiting factor stood out."}
-                        {activeCell.extremes && <><br/>Daily extremes: {activeCell.extremes.hotDays} day{activeCell.extremes.hotDays === 1 ? "" : "s"} at or above {activeCell.extremes.heatThreshold}°C (a heat-stress rule of thumb for this crop) and a longest dry spell of {activeCell.extremes.longestDrySpell} day{activeCell.extremes.longestDrySpell === 1 ? "" : "s"}{activeCell.extremes.longDrySpell ? " in a season that normally has rain" : ""}.</>}
+                        <br/>Days at or above {activeCell.extremes?.heatThreshold ?? "the heat threshold"}{activeCell.extremes ? "°C" : ""} · {activeCell.extremes?.hotDays ?? "unrated"}. Longest dry spell · {activeCell.extremes?.longestDrySpell == null ? "unrated" : activeCell.extremes.longestDrySpell+" days"}.
                         {activeCell.wetnessAnomaly !== null && <><br/>Root-zone soil wetness averaged {activeCell.wetness.toFixed(2)}, {activeCell.wetnessAnomaly >= 0 ? "above" : "below"} the usual {activeCell.wetnessNormal.toFixed(2)} for these months{analysis.changed ? " (observed history, not changed by the scenario)" : ""}.</>}
                       </div>
                     ) : <div className="rp-detail">Click a coloured square above to see the reasons for that season.</div>}
@@ -352,25 +347,26 @@ export default function ReplayIntelligence() {
                     <div className="vi-table-scroll"><table className="rp-matrix"><thead><tr><th>Rotation</th>{analysis.presets.map((p) => <th key={p.key}>{p.label}</th>)}</tr></thead><tbody>
                       {analysis.matrix.map((row) => {
                         const baseCell = row.cells[0];
-                        return <tr key={row.label}><td><strong>{row.label}</strong></td>{row.cells.map((c, i) => { const worse = i > 0 && c.notFavourableShare - baseCell.notFavourableShare > 0.1; return <td key={c.key} className={worse ? "bad" : ""}>{pct(c.notFavourableShare)} not favourable<small>match {Math.round(c.meanFit * 100)}% · {c.badYears} bad year{c.badYears === 1 ? "" : "s"}</small></td>; })}</tr>;
+                        if (!baseCell) return <tr key={row.label}><td>{row.label}</td><td colSpan={analysis.presets.length}>{row.reason}</td></tr>;
+                        return <tr key={row.label}><td><strong>{row.label}</strong></td>{row.cells.map((c, i) => { const worse = i > 0 && c.notFavourableShare - baseCell.notFavourableShare > 0.1; return <td key={c.key} className={worse ? "bad" : ""}>{pct(c.notFavourableShare)} not favourable<small>match {Math.round(c.meanFit * 100)}% · {c.affected}/{c.windows} difficult windows · score {c.score.toFixed(1)}</small></td>; })}</tr>;
                       })}
                     </tbody></table></div>
-                    <small className="vi-method-note">Red marks a scenario that raises the not-favourable share by more than 10 percentage points. A rotation that barely changes is more resilient to that kind of shift.</small>
+                    <small className="vi-method-note">Red marks a scenario that raises the not-favourable share by more than 10 percentage points. This share includes both marginal and unfavourable slots.</small>
                   </section>
 
                   <section className="vi-white-panel">
                     <div className="vi-panel-title"><div><span className="vi-overline">09 / HISTORICAL TRENDS</span><h2>Annual rainfall and temperature</h2><p>Yearly totals for your field&apos;s NASA POWER grid cell with a straight-line trend.</p></div></div>
-                    <div className="rp-trends" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 14 }}>
+                    <div className="rp-trends" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%,300px), 1fr))", gap: 14 }}>
                       <TrendChart years={analysis.trends.years} valueKey="rain" slope={analysis.trends.rainPerDecade} unit="mm" color="#4f86a8" label="Annual rainfall (mm)"/>
                       <TrendChart years={analysis.trends.years} valueKey="temp" slope={analysis.trends.tempPerDecade} unit="°C" color="#c2412f" label="Mean temperature (°C)"/>
                     </div>
-                    <small className="vi-method-note">25 years is a short record and gridded model output can contain artefacts, so these trends describe the data here and are not a climate-change attribution.</small>
+                    <small className="vi-method-note">This is a limited record and gridded model output can contain artefacts, so these trends describe the data here and are not a climate-change attribution.</small>
                   </section>
 
                   <section className="vi-caveats"><div><span className="vi-overline">READ THE RESULTS RESPONSIBLY</span><h3>What this can—and cannot—tell you.</h3></div><ul>
-                    <li>Seasons are rated from monthly average temperature and rainfall plus approximate crop requirements. Heat waves, dry spells, storms, frost, pests and floods inside a month are not seen, so real bad seasons can be missed.</li>
+                    <li>Seasons are rated from monthly average temperature and rainfall plus approximate crop requirements. Daily heat and dry spells affect fit when at least 80% of the relevant days are available. Storms, frost, pests and flooding can be missed.</li>
                     <li>Ratings describe how favourable the weather was. They are not yield estimates, and they do not capture management, variety, soil or markets.</li>
-                    <li>Scenarios shift every month by the same amount. They are simple sensitivity tests, not climate projections for your region.</li>
+                    <li>Scenarios hold planting months fixed. They are simple sensitivity tests, not climate projections for your region.</li>
                     <li>Sowing windows come from the rotation engine&apos;s best match to average climate; a farmer may sow earlier or later.</li>
                     <li>NASA POWER values are gridded model estimates (about 50 km) and soil wetness is a MERRA-2 model value, not SMAP or a field measurement.</li>
                     <li>Validate any change to your rotation with local agricultural advice.</li>

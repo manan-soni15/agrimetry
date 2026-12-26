@@ -1,15 +1,39 @@
 "use client";
+import FieldWorkspace from "../FieldWorkspace";
+import { fieldKey, readRun, readTest, saveRun } from "@/lib/rotation/snapshot";
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { area as calculateArea } from "@turf/area";
 import { CROPS, EQUIPMENT } from "@/lib/rotation/crops";
-import { buildClimate, CRITERIA, DEFAULT_PRIORITIES, generateStrategies, MONTH_NAMES, soilForEngine } from "@/lib/rotation/engine";
-import { buildSoilProfile } from "@/lib/soil-health/interpret";
+import { CRITERIA, DEFAULT_PRIORITIES, parseSlots, MONTH_NAMES } from "@/lib/rotation/engine";
+import { runComparison } from "@/lib/rotation/run";
+import { MODEL_VERSION, DEFAULT_RESILIENCE_WEIGHT } from "@/lib/replay/resilience";
+import ResiliencePanel, { ScoreSummary } from "./ResiliencePanel";
 
-const FIELDS_KEY = "agrimetry:global-farm-map:v1";
-const SELECTED_FIELD_KEY = "agrimetry:vegetation:selected-field:v1";
-const TEST_KEY_PREFIX = "agrimetry:soil-test:v1:";
+async function compare(data, signal) {
+  if (typeof Worker === "undefined") return runComparison(data);
+  let worker;
+  try { worker = new Worker(new URL("./planner.worker.js", import.meta.url), { type: "module" }); }
+  catch { return runComparison(data); }
+  const stop = () => worker.terminate();
+  let cancel;
+  try {
+    const result = await new Promise((resolve,reject) => {
+      cancel = () => reject(new Error("Comparison cancelled."));
+      signal.addEventListener("abort", cancel, { once: true });
+      worker.onmessage = e => resolve(e.data);
+      worker.onerror = e => { e.preventDefault(); resolve(null); };
+      worker.postMessage(data);
+    });
+    if (result?.error) throw new Error(result.error);
+    return result ?? runComparison(data);
+  } finally {
+    signal.removeEventListener("abort",cancel);
+    stop();
+  }
+}
+
 const STRATEGY_COLORS = ["#8a6a63", "#426b46", "#4f86a8", "#d6a53a"];
 const PRIORITY_ROWS = [
   { key: "water", label: "Water availability", hint: "How much water is a constraint" },
@@ -34,7 +58,6 @@ function Icon({ name, size = 18 }) {
 }
 
 const fieldName = (feature, index = 0) => feature?.properties?.fieldName || feature?.properties?.name || `Field ${index + 1}`;
-const fieldKey = (feature, index = 0) => String(feature?.id || feature?.properties?.fieldName || `field-${index}`);
 function areaLabel(feature) {
   try {
     const m2 = calculateArea(feature);
@@ -72,16 +95,22 @@ function ClimateStrip({ climate }) {
 }
 
 export default function RotationIntelligence() {
-  const [fields, setFields] = useState([]);
-  const [selectedFieldId, setSelectedFieldId] = useState("");
-  const [seasonsPerYear, setSeasonsPerYear] = useState(1);
-  const [irrigation, setIrrigation] = useState("rainfed");
-  const [existing, setExisting] = useState(["", "", "", ""]);
-  const [priorities, setPriorities] = useState(DEFAULT_PRIORITIES);
-  const [marketCrops, setMarketCrops] = useState([]);
-  const [specifyEquipment, setSpecifyEquipment] = useState(false);
-  const [equipment, setEquipment] = useState([]);
-  const [useSoil, setUseSoil] = useState(true);
+  return <FieldWorkspace component={FieldPanel}/>;
+}
+
+function FieldPanel({fields,selectedFieldId,selectField,field}) {
+  const [saved] = useState(() => readRun(field,selectedFieldId)?.inputs);
+  const [seasonsPerYear, setSeasonsPerYear] = useState(saved?.seasonsPerYear ?? 1);
+  const [irrigation, setIrrigation] = useState(saved?.irrigation ?? "rainfed");
+  const [existing, setExisting] = useState(() => Array.from({length:4},(_,i)=>saved?.existing[i] || ""));
+  const [priorities, setPriorities] = useState(saved?.priorities ?? DEFAULT_PRIORITIES);
+  const [marketCrops, setMarketCrops] = useState(saved?.marketCrops ?? []);
+  const [specifyEquipment, setSpecifyEquipment] = useState(!!saved?.equipment);
+  const [equipment, setEquipment] = useState(saved?.equipment ?? []);
+  const [useSoil, setUseSoil] = useState(saved?.useSoil ?? true);
+  const [resilienceWeight,setWeight] = useState(saved?.resilienceWeight ?? DEFAULT_RESILIENCE_WEIGHT);
+  const job=useRef(null);
+  useEffect(()=>()=>job.current?.abort(),[]);
   const [loading, setLoading] = useState(false);
   const [stage, setStage] = useState("");
   const [error, setError] = useState("");
@@ -89,103 +118,66 @@ export default function RotationIntelligence() {
   const [selected, setSelected] = useState(0);
   const climateCache = useRef(new Map());
 
-  useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(FIELDS_KEY) || "[]");
-      const selectedField = JSON.parse(localStorage.getItem(SELECTED_FIELD_KEY) || "null");
-      const safe = Array.isArray(stored) ? stored.filter((f) => ["Polygon", "MultiPolygon"].includes(f?.geometry?.type)) : [];
-      if (selectedField?.geometry && !safe.some((f) => String(f.id) === String(selectedField.id))) safe.unshift(selectedField);
-      setFields(safe);
-      if (selectedField?.geometry) setSelectedFieldId(fieldKey(selectedField));
-      else if (safe.length) setSelectedFieldId(fieldKey(safe[0], 0));
-    } catch {
-      setError("Saved field boundaries could not be read. Return to the Global Farm Map and save the field again.");
-    }
-  }, []);
-
   const selectedIndex = fields.findIndex((f, i) => fieldKey(f, i) === selectedFieldId);
   const selectedField = selectedIndex >= 0 ? fields[selectedIndex] : null;
   const selectedName = selectedField ? fieldName(selectedField, selectedIndex) : "Selected field";
   const selectedArea = useMemo(() => (selectedField ? areaLabel(selectedField) : "—"), [selectedField]);
 
-  function selectField(id) {
-    const feature = fields.find((item, index) => fieldKey(item, index) === id);
-    setSelectedFieldId(id);
-    setResult(null);
-    setError("");
-    if (feature) { try { localStorage.setItem(SELECTED_FIELD_KEY, JSON.stringify(feature)); } catch {} }
-  }
   const toggle = (list, setList, id) => setList(list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
 
-  async function loadClimate(centre) {
-    const key = `${centre.latitude.toFixed(2)},${centre.longitude.toFixed(2)}`;
+  async function loadClimate(centre,signal) {
+    const key = new URLSearchParams({lat:centre.latitude,lon:centre.longitude}).toString();
     if (climateCache.current.has(key)) return climateCache.current.get(key);
-    const response = await fetch(`/api/climate-normals?lat=${centre.latitude.toFixed(4)}&lon=${centre.longitude.toFixed(4)}`);
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || `Climate lookup failed (HTTP ${response.status}).`);
-    const climate = buildClimate(payload.parameter, payload.startYear, payload.endYear);
-    if (!climate) throw new Error("NASA POWER returned too little history for a climate baseline here.");
-    climateCache.current.set(key, climate);
-    return climate;
+    const response=await fetch("/api/climate-history?"+key,{signal});
+    const history=await response.json();
+    if (!response.ok || !history?.parameter) throw new Error(history?.error || "Climate lookup failed.");
+    climateCache.current.set(key,history);
+    return history;
   }
 
-  async function loadSoil() {
-    let layers = null;
-    let soilMoisture = null;
-    let note = null;
+  async function loadSoil(signal) {
+    const test = readTest(field,selectedFieldId);
     try {
-      const response = await fetch("/api/soil-health", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ field: selectedField }) });
-      const payload = await response.json().catch(() => ({}));
-      if (response.ok) {
-        layers = payload.layers || null;
-        soilMoisture = payload.soilMoisture || null;
-        note = payload.warnings?.join(" ") || (!layers ? "Mapped soil properties are unavailable. Rotation scoring continues with the information that is available." : null);
-      } else note = payload.error || `Soil and water context could not be loaded (HTTP ${response.status}).`;
+      const response=await fetch("/api/soil-health",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({field}),signal});
+      const payload=await response.json();
+      if (!response.ok) throw new Error(payload.error || "Soil lookup failed.");
+      return {...payload,test,note:payload.warnings?.join(" ") || (!payload.layers ? "Mapped soil properties are unavailable." : null)};
     } catch (error) {
-      note = error?.message || "Soil and water context could not be loaded.";
+      return {test,note:error.message || "Mapped soil properties are unavailable."};
     }
-    let test = null;
-    try { test = JSON.parse(localStorage.getItem(TEST_KEY_PREFIX + selectedFieldId) || "null"); } catch {}
-    const profile = buildSoilProfile(layers, test);
-    const soil = soilForEngine(profile);
-    return { soil, profile, note, soilMoisture, usedTest: profile.farmerValuesUsed.length > 0, usedSoilGrids: Boolean(layers) };
   }
 
-  async function runAnalysis(event) {
-    event?.preventDefault();
-    const centre = selectedField ? fieldCentre(selectedField) : null;
-    if (!centre) { setError("Choose or save a farm boundary on the Global Farm Map first."); return; }
-    const slots = existing.slice(0, seasonsPerYear === 1 ? 4 : 4).filter(Boolean);
-    if (slots.length < 2) { setError("Pick at least two crops for your current rotation so it can be compared. Use the crops you grow now, in order."); return; }
-    if (seasonsPerYear === 2 && slots.length % 2 !== 0) { setError("With two seasons per year, pick crops in pairs (warm season then cool season)."); return; }
+  async function runAnalysis() {
+    const centre=fieldCentre(field);
+    if (!centre) { setError("Save a valid field boundary first."); return; }
+    job.current?.abort();
+    job.current=new AbortController();
+    const {signal}=job.current;
     setLoading(true);
     setError("");
     setResult(null);
     try {
-      setStage("Loading years of climate for your field…");
-      const [climate, soilInfo] = await Promise.all([loadClimate(centre), useSoil ? loadSoil() : Promise.resolve({ soil: null, note: null })]);
-      setStage("Scoring thousands of crop sequences…");
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      const strategies = generateStrategies({
-        climate, seasonsPerYear, irrigation, soil: soilInfo.soil,
-        marketCrops: marketCrops.length ? marketCrops : null,
-        equipment: specifyEquipment ? equipment : null,
-        priorities,
-      }, slots);
-      if (!strategies) throw new Error("A climate baseline could not be built for this location.");
-      setResult({ strategies, climate, soilInfo, centre, slots });
-      try {
-        const saved = [strategies.existing, ...strategies.alternatives].filter(Boolean).map((row) => ({ label: row.label, cropIds: row.cropIds }));
-        localStorage.setItem("agrimetry:rotation:last:v1", JSON.stringify({ fieldId: selectedFieldId, seasonsPerYear, irrigation, strategies: saved }));
-        // Full set of farmer-provided inputs, so the Evidence Passport can reproduce this comparison.
-        localStorage.setItem("agrimetry:rotation:inputs:v1", JSON.stringify({ fieldId: selectedFieldId, seasonsPerYear, irrigation, existing: slots, priorities, marketCrops, equipment: specifyEquipment ? equipment : null, savedAt: new Date().toISOString() }));
-      } catch {}
+      const slots=parseSlots(existing,seasonsPerYear);
+      if (!slots.length) throw new Error("Choose two to four crops in the order you grow them.");
+      const inputs={fieldId:selectedFieldId,seasonsPerYear,irrigation,existing:slots,priorities,marketCrops,
+        equipment:specifyEquipment?equipment:null,useSoil,resilienceWeight};
+      setStage("Loading monthly and daily climate history…");
+      const [history,soil]=await Promise.all([loadClimate(centre,signal),useSoil?loadSoil(signal):null]);
+      if (signal.aborted) return;
+      setStage("Testing crop sequences under historical and changing conditions…");
+      const output=await compare({history,soil,inputs},signal);
+      if (signal.aborted) return;
+      setResult({...output,soilInfo:soil || {}});
       setSelected(0);
-    } catch (runError) {
-      setError(runError.message || "Unable to compare crop rotations.");
+      try {
+        saveRun({model:MODEL_VERSION,geometry:field.geometry,inputs,history,soil,results:output.strategies,savedAt:new Date().toISOString()});
+      } catch {
+        setError("Browser storage is full or blocked. This comparison is visible here only. Replay and Passport may still show an older saved run.");
+      }
+    } catch (error) {
+      if (!signal.aborted) setError(error.message || "Unable to compare crop rotations.");
     } finally {
-      setLoading(false);
-      setStage("");
+      if (!signal.aborted) { setLoading(false);setStage(""); }
     }
   }
 
@@ -193,7 +185,7 @@ export default function RotationIntelligence() {
   const best = result?.strategies.alternatives[0];
   const current = result?.strategies.existing;
   const chosen = rows[selected] || null;
-  const weights = result?.strategies.ctx.weights;
+
 
   return (
     <main className="vi-page">
@@ -211,10 +203,10 @@ export default function RotationIntelligence() {
         <section className="vi-intro">
           <div>
             <span className="vi-kicker"><span/> CROP ROTATION INTELLIGENCE ENGINE</span>
-            <h1>Compare your rotation with <em>better options</em>.</h1>
+            <h1>Compare your rotation under <em>changing conditions</em>.</h1>
             <p>Tell Agrimetry what you grow now and what matters to you. It scores your rotation and the best alternatives on climate and water fit, soil, nitrogen, crop sequence, erosion, organic matter, water use, market and equipment, and explains every score, with benefits, risks and what information is still missing.</p>
           </div>
-          <div className="vi-intro-note"><Icon name="rotate" size={20}/><span>{CROPS.length} crops · 10 criteria · explainable scores<br/><strong>Uses your climate and soil data</strong></span></div>
+          <div className="vi-intro-note"><Icon name="rotate" size={20}/><span>{CROPS.length} crops · 10 criteria · explainable scores<br/><strong>Climate history · optional soil data</strong></span></div>
         </section>
 
         {fields.length === 0 ? (
@@ -224,7 +216,7 @@ export default function RotationIntelligence() {
           </section>
         ) : (
           <div className="vi-workspace">
-            <aside className="vi-controls-panel">
+            <aside className="vi-controls-panel" onChangeCapture={()=>{setResult(null);setError("");}}>
               <div className="vi-panel-heading"><span className="vi-section-number">01</span><div><small>YOUR FIELD</small><h2>Choose your field</h2></div></div>
               <label className="vi-field-label">Saved farm / field
                 <select value={selectedFieldId} onChange={(event) => selectField(event.target.value)}>
@@ -233,6 +225,7 @@ export default function RotationIntelligence() {
               </label>
               <div className="vi-selected-summary"><span className="vi-summary-icon"><Icon name="map" size={17}/></span><div><strong>{selectedName}</strong><small>{selectedArea}</small></div></div>
 
+              <fieldset className="ro-inputs" disabled={loading}>
               <div className="vi-panel-divider"/>
               <div className="vi-panel-heading"><span className="vi-section-number">02</span><div><small>YOUR SYSTEM</small><h2>Seasons and water</h2></div></div>
               <label className="vi-field-label">Crops per year
@@ -266,6 +259,11 @@ export default function RotationIntelligence() {
               <div className="vi-panel-divider"/>
               <div className="vi-panel-heading"><span className="vi-section-number">04</span><div><small>WHAT MATTERS TO YOU</small><h2>Your priorities</h2></div></div>
               <div className="ro-sliders">
+                <label className="ro-slider-row">
+                  <div><span>Climate resilience</span><strong>{resilienceWeight}%</strong></div>
+                  <input type="range" min="0" max="100" step="5" value={resilienceWeight} onChange={e=>setWeight(Number(e.target.value))}/>
+                  <small>Remaining {100-resilienceWeight}% comes from suitability. Set to 0 to rank by suitability alone.</small>
+                </label>
                 {PRIORITY_ROWS.map((row) => (
                   <label className="ro-slider-row" key={row.key}>
                     <div><span>{row.label}</span><strong>{priorities[row.key]} / 5</strong></div>
@@ -279,11 +277,13 @@ export default function RotationIntelligence() {
               <div className="vi-panel-heading"><span className="vi-section-number">05</span><div><small>OPTIONAL DETAILS</small><h2>Market, machinery, soil</h2></div></div>
               <p className="sh-form-help">Crops you can sell locally (leave empty if unsure):</p>
               <div className="ro-chips">{CASH_CROPS.map((crop) => <label key={crop.id} className={`ro-chip ${marketCrops.includes(crop.id) ? "on" : ""}`}><input type="checkbox" checked={marketCrops.includes(crop.id)} onChange={() => toggle(marketCrops, setMarketCrops, crop.id)}/>{crop.name.split(" (")[0]}</label>)}</div>
-              <label className="vi-check-row"><input type="checkbox" checked={specifyEquipment} onChange={(event) => setSpecifyEquipment(event.target.checked)}/><span>I will list my equipment<small>Otherwise equipment fit is left neutral.</small></span></label>
+              <label className="vi-check-row"><input type="checkbox" checked={specifyEquipment} onChange={(event) => setSpecifyEquipment(event.target.checked)}/><span>I will list my equipment<small>Leave unchecked to exclude equipment fit.</small></span></label>
               {specifyEquipment && <div className="ro-equip">{EQUIPMENT.map((item) => <label key={item.id}><input type="checkbox" checked={equipment.includes(item.id)} onChange={() => toggle(equipment, setEquipment, item.id)}/>{item.label}</label>)}</div>}
               <label className="vi-check-row"><input type="checkbox" checked={useSoil} onChange={(event) => setUseSoil(event.target.checked)}/><span>Use soil data<small>Fetches mapped soil properties, NASA soil-water history and your saved soil test. If one service fails, scoring continues with the remaining inputs.</small></span></label>
 
+              </fieldset>
               <button type="button" className="vi-run-button" onClick={runAnalysis} disabled={loading || !selectedField}><Icon name={loading ? "refresh" : "rotate"} size={17}/>{loading ? "Comparing rotations…" : "Compare rotations"}</button>
+              {result && <button type="button" className="sh-link-button" onClick={()=>{climateCache.current.clear();runAnalysis();}}>Refresh climate and selected evidence</button>}
               {error && <div className="vi-error" role="alert"><Icon name="info" size={17}/><span>{error}</span></div>}
               <div className="vi-source-note"><Icon name="info" size={15}/><p>Crop values are approximate, general agronomic guidance, not local recommendations. Scores rank options; they do not predict yield or profit.</p></div>
             </aside>
@@ -300,20 +300,22 @@ export default function RotationIntelligence() {
                   {(result.strategies.notices || []).map((notice) => <div className="vi-error sh-notice" role="status" key={notice}><Icon name="info" size={17}/><span>{notice}</span></div>)}
                   {result.strategies.message && <div className="vi-error sh-notice" role="status"><Icon name="info" size={17}/><span>{result.strategies.message}</span></div>}
                   {result.soilInfo.note && <div className="sh-service-notice" role="status"><span className="sh-service-notice-icon"><Icon name="info" size={17}/></span><div><strong>{result.soilInfo.soilMoisture?.available && result.soilInfo.soilMoisture.kind === "wetness" ? "Using a broader NASA water dataset" : "Some environmental data could not be loaded"}</strong><p>{result.soilInfo.note} Rotation scoring continues with available inputs; missing soil properties remain unknown rather than being replaced with invented values.</p></div></div>}
-                  {result.soilInfo.soilMoisture?.available && <section className="vi-story-panel sh-rotation-moisture"><div className="vi-story-intro"><span className="vi-story-leaf"><Icon name="droplets" size={21}/></span><div><span className="vi-overline">{result.soilInfo.soilMoisture.kind === "smap" ? "NASA SMAP · LANDSCAPE WATER MEMORY" : "NASA POWER · LANDSCAPE WETNESS CONTEXT"}</span><h2>{result.soilInfo.soilMoisture.story?.headline || "Recent soil-water context"}</h2><p>{result.soilInfo.soilMoisture.story?.observations?.join(" ") || "Recent surface and root-zone moisture estimates add context to this field's wider landscape."}</p></div></div><p className="vi-method-note">This approximately {Math.round((result.soilInfo.soilMoisture.source?.nativeResolutionMetres || 9000) / 1000)} km gridded water estimate is shown as context only. It does not replace pH, texture or bulk-density inputs and is not used as a soil-fit score.</p></section>}
+                  {result.soilInfo.soilMoisture?.available && <section className="vi-story-panel sh-rotation-moisture"><div className="vi-story-intro"><span className="vi-story-leaf"><Icon name="droplets" size={21}/></span><div><span className="vi-overline">{result.soilInfo.soilMoisture.kind === "smap" ? "NASA SMAP · LANDSCAPE WATER MEMORY" : "NASA POWER · LANDSCAPE WETNESS CONTEXT"}</span><h2>{result.soilInfo.soilMoisture.story?.headline || "Recent soil-water context"}</h2><p>{result.soilInfo.soilMoisture.story?.observations?.join(" ") || "Recent surface and root-zone moisture estimates add context to this field's wider landscape."}</p></div></div><p className="vi-method-note">This approximately {Math.round((result.soilInfo.soilMoisture.source?.nativeResolutionMetres || (result.soilInfo.soilMoisture.kind==="wetness"?50000:9000)) / 1000)} km gridded water estimate is shown as context only. It does not replace pH, texture or bulk-density inputs and is not used as a soil-fit score.</p></section>}
 
-                  {best && current && (
+                  {current && !result.strategies.comparable && <p className="vi-method-note">Check the current schedule, available history and feasibility warnings before comparing totals. A direct recommendation is unavailable.</p>}
+                  {best && current && result.strategies.comparable && best.total > current.total && (
                     <section className="vi-story-panel"><div className="vi-story-intro"><span className="vi-story-leaf"><Icon name="rotate" size={21}/></span><div><span className="vi-overline">SUMMARY</span><h2>{best.total > current.total + 3 ? "A different rotation scores higher for your priorities" : "Your rotation is already close to the best options"}</h2><p>Your current rotation scores <strong>{current.total.toFixed(0)}</strong> out of 100. The top alternative, <strong>{best.crops.join(" → ")}</strong>, scores <strong>{best.total.toFixed(0)}</strong>. Scores compare options for your own priorities and local conditions; open each card for the reasons, risks and missing information.</p></div></div></section>
                   )}
 
                   <section className="vi-white-panel">
-                    <div className="vi-panel-title"><div><span className="vi-overline">07 / OPTIONS SIDE BY SIDE</span><h2>{rows.length} rotation strategies</h2><p>Select a card to see its schedule and explanation. All totals use your priorities.</p></div></div>
+                    <div className="vi-panel-title"><div><span className="vi-overline">07 / OPTIONS SIDE BY SIDE</span><h2>{rows.length} rotation strategies</h2><p>Select a card to see its schedule and explanation. The bars show suitability criteria. A dash means that evidence is missing.</p></div></div>
                     <div className="ro-compare">
                       {rows.map((row, index) => (
                         <button type="button" key={row.label} className={`ro-card ${selected === index ? "active" : ""}`} onClick={() => setSelected(index)}>
                           <span className={`ro-badge ${row === current ? "current" : ""}`}>{row === current ? "CURRENT" : `#${rows.filter((r) => r !== current).indexOf(row) + 1}`}</span>
                           <span className="ro-card-label">{row.label}</span>
                           <span className="ro-card-score">{row.total.toFixed(0)}<small> / 100</small></span>
+                          <ScoreSummary row={row}/>
                           <span className="ro-card-seq">{row.crops.map((c) => c.split(" (")[0]).join(" → ")}</span>
                         </button>
                       ))}
@@ -322,7 +324,7 @@ export default function RotationIntelligence() {
                       {CRITERIA.map((criterion) => (
                         <div className="ro-bar-row" key={criterion.key}>
                           <span>{criterion.label}</span>
-                          <div className="ro-bar-set">{rows.map((row, index) => <div className="ro-bar" key={row.label}><span style={{ width: `${row.scores[criterion.key]}%`, background: STRATEGY_COLORS[index % STRATEGY_COLORS.length] }}/><em>{row.scores[criterion.key]}</em></div>)}</div>
+                          <div className="ro-bar-set">{rows.map((row, index) => <div className="ro-bar" key={row.label}><span style={{ width: `${row.scores[criterion.key] ?? 0}%`, background: STRATEGY_COLORS[index % STRATEGY_COLORS.length] }}/><em>{row.scores[criterion.key] ?? "—"}</em></div>)}</div>
                         </div>
                       ))}
                     </div>
@@ -331,6 +333,7 @@ export default function RotationIntelligence() {
 
                   {chosen && (
                     <>
+                      <ResiliencePanel row={chosen}/>
                       <section className="vi-white-panel">
                         <div className="vi-panel-title"><div><span className="vi-overline">08 / {chosen.label.toUpperCase()}</span><h2>{chosen.crops.map((c) => c.split(" (")[0]).join(" → ")}</h2><p>Total {chosen.total.toFixed(0)} / 100. The cycle repeats after the last crop.</p></div></div>
                         <div className="vi-table-scroll"><table><thead><tr><th>Slot</th><th>When</th><th>Crop</th><th>Sow – harvest</th><th>Climate fit</th><th>Soil fit</th><th>Rain vs need</th><th>Nitrogen</th></tr></thead><tbody>{chosen.schedule.map((s) => <tr key={s.slot}><td>{s.slot}</td><td>{s.season}</td><td>{s.crop}</td><td>{s.sow ? `${s.sow} – ${s.harvest}` : "—"}</td><td>{s.climateFit}%</td><td>{s.soilFit === null ? "unknown" : `${s.soilFit}%`}</td><td>{s.rainMm === null ? "—" : `${s.rainMm} / ${s.needMm} mm`}</td><td>{s.nitrogen}</td></tr>)}</tbody></table></div>
@@ -338,9 +341,8 @@ export default function RotationIntelligence() {
                       </section>
 
                       <section className="vi-white-panel">
-                        <div className="vi-panel-title"><div><span className="vi-overline">09 / WHY THIS SCORE</span><h2>Criterion by criterion</h2><p>Each criterion scores 0–100. Weight shows how much it counts, based on your priorities.</p></div></div>
-                        <div className="ro-explain">{chosen.breakdown.map((item) => <div className="ro-explain-row" key={item.key}><b>{item.label}: {item.score}/100</b> <small>· weight {item.weight.toFixed(0)}%</small><br/>{item.explanation}</div>)}</div>
-                        {weights && <div className="ro-weights">{CRITERIA.map((c) => <span key={c.key}>{c.label} {weights[c.key].toFixed(0)}%</span>)}</div>}
+                        <div className="vi-panel-title"><div><span className="vi-overline">09 / WHY THIS SCORE</span><h2>Suitability by criterion</h2><p>Each criterion scores 0–100. Weight shows how much it counts, based on your priorities.</p></div></div>
+                        <div className="ro-explain">{chosen.breakdown.map((item) => <div className="ro-explain-row" key={item.key}><b>{item.label}: {item.score==null?"Not assessed":item.score+"/100"}</b> <small>· weight {item.weight.toFixed(0)}%</small><br/>{item.explanation}</div>)}</div>
                       </section>
 
                       <section className="vi-white-panel">
@@ -358,12 +360,12 @@ export default function RotationIntelligence() {
                   <section className="vi-caveats"><div><span className="vi-overline">READ THE RESULTS RESPONSIBLY</span><h3>What this can—and cannot—tell you.</h3></div><ul>
                     <li>Crop requirements are generalised values (growing length, temperature, water use, pH, texture, nitrogen) and vary with variety, management and local conditions. Validate any recommendation with local agricultural advice before changing your rotation.</li>
                     <li>Scores rank options against each other. They do not forecast yield, profit or market prices; market fit only uses the crops you said you can sell.</li>
-                    <li>Climate is a 25-year monthly average from NASA POWER (about 50 km grid). Year-to-year variation, frost, heat spikes and flood risk are not modelled.</li>
+                    <li>NASA POWER provides regional climate estimates. Daily heat and dry spells are assessed where coverage permits. Local frost and flooding can still be missed.</li>
                     <li>Rotations are compared as fixed cycles with one crop per season slot. Intercropping, relay cropping, perennials, tillage and fertiliser practice are not modelled.</li>
                     <li>Green-manure and fodder crops are limited to one per cycle so suggestions remain productive. Soil nutrients (N, P, K) and salinity are not assessed.</li>
-                    <li>Soil compatibility uses available SoilGrids mapped properties (250 m) and any soil test you entered. NASA soil-water estimates are separate landscape-scale context and is not substituted for pH, texture or bulk density. A recent test from your own field is more reliable.</li>
+                    <li>Soil compatibility uses available SoilGrids mapped properties (250 m) and any soil test you entered. NASA soil-water estimates are separate landscape-scale context and are not substituted for pH, texture or bulk density. A recent test from your own field is more reliable.</li>
                   </ul></section>
-                  <div className="vi-source-footer"><span>DATA: NASA POWER (MERRA-2) · NASA SMAP · ISRIC SOILGRIDS · GENERAL CROP GUIDANCE (FAO-STYLE)</span><span>{result.strategies.candidateCount?.toLocaleString()} valid crop sequences evaluated.</span><Link href="/explore/soil-health">Edit soil test <Icon name="external" size={12}/></Link></div>
+                  <div className="vi-source-footer"><span>NASA POWER · GENERAL CROP GUIDANCE{useSoil && " · OPTIONAL SOIL CONTEXT"}</span><span>{result.strategies.candidateCount?.toLocaleString()} valid crop sequences evaluated.</span><Link href="/explore/soil-health">Edit soil test <Icon name="external" size={12}/></Link></div>
                 </>
               )}
             </section>
